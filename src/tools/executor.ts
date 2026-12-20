@@ -128,6 +128,12 @@ function abortedError(): Error {
   return new Error(ABORTED_MESSAGE);
 }
 
+/** ENOENT from disk, or ACP resource-not-found (-32002) from the client. */
+function isNotFoundError(err: unknown): boolean {
+  if (!isRecord(err)) return false;
+  return err["code"] === "ENOENT" || err["code"] === -32002;
+}
+
 /** Count non-overlapping literal matches; snippet must be non-empty. */
 function countNonOverlappingMatches(text: string, snippet: string): number {
   let count = 0;
@@ -766,13 +772,16 @@ export class ToolExecutor {
       if (this.signal?.aborted) {
         return this.cancelledEditOutcome(toolCallId, "Write cancelled by turn.");
       }
-      // What the file held before, so the client can show the write as a diff.
-      // A file that does not exist yet is a creation (oldText null).
-      let previous: string | null = null;
+      // Old contents for the diff: null only for a missing file, undefined
+      // (no diff) when the read fails for any other reason.
+      let previous: string | null | undefined;
       try {
         previous = await this.performRead(absolutePath);
-      } catch {
-        previous = null;
+      } catch (err) {
+        previous = isNotFoundError(err) ? null : undefined;
+      }
+      if (this.signal?.aborted) {
+        return this.cancelledEditOutcome(toolCallId, "Write cancelled by turn.");
       }
       await this.performWrite(absolutePath, content);
 
@@ -783,7 +792,9 @@ export class ToolExecutor {
           toolCallId,
           status: "completed",
           rawOutput: { success: true },
-          content: [{ type: "diff", path: absolutePath, oldText: previous, newText: content }],
+          ...(previous !== undefined
+            ? { content: [{ type: "diff", path: absolutePath, oldText: previous, newText: content }] }
+            : {}),
         },
       });
 

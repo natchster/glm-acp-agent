@@ -453,6 +453,98 @@ test("write_file reports the write as an ACP diff, with null oldText for a new f
   }
 });
 
+test("write_file leaves the diff off when an existing file is over the read limit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "glm-executor-write-diff-large-"));
+  const path = join(dir, "big.txt");
+  writeFileSync(path, "x".repeat(64), "utf8");
+  const conn = createConnectionStub();
+  const limits: ResourceLimits = {
+    toolResultBytes: 262_144, fileReadBytes: 16, listEntries: 2000, listBytes: 262_144,
+    fsConcurrency: 16,
+  };
+  const exec = new ToolExecutor(conn as never, "s1", null, undefined, null, null, dir, () => "default", () => undefined, limits);
+  try {
+    const result = await exec.execute("tc1", "write_file", JSON.stringify({ path, content: "small\n" }));
+    assert.match(result.content, /written successfully/);
+    assert.equal(readFileSync(path, "utf8"), "small\n");
+    assert.deepEqual(completedDiffs(conn), [undefined]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("write_file uses oldText null only for a client resource-not-found, not other read errors", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "glm-executor-write-diff-client-errors-"));
+  const path = join(dir, "out.txt");
+  const updates: Array<Record<string, unknown>> = [];
+  let readFailure: Error = new Error("permission denied");
+  const conn = {
+    updates,
+    async sessionUpdate(payload: Record<string, unknown>) { updates.push(payload); },
+    async requestPermission() { return { outcome: { outcome: "selected", optionId: "allow" } }; },
+    async readTextFile(): Promise<{ content: string }> { throw readFailure; },
+    async writeTextFile() {},
+  };
+  const exec = new ToolExecutor(conn as never, "s1", FULL_CAPS);
+  try {
+    await exec.execute("tc1", "write_file", JSON.stringify({ path, content: "a\n" }));
+    readFailure = Object.assign(new Error("Resource not found"), { code: -32002 });
+    await exec.execute("tc2", "write_file", JSON.stringify({ path, content: "b\n" }));
+    assert.deepEqual(completedDiffs(conn), [
+      undefined,
+      [{ type: "diff", path, oldText: null, newText: "b\n" }],
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("write_file does not write when the turn aborts during the pre-read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "glm-executor-write-abort-preread-"));
+  const path = join(dir, "out.txt");
+  writeFileSync(path, "keep", "utf8");
+  const abortController = new AbortController();
+  let writeCalls = 0;
+  const conn = {
+    updates: [] as Array<Record<string, unknown>>,
+    async sessionUpdate(payload: Record<string, unknown>) { this.updates.push(payload); },
+    async requestPermission() { return { outcome: { outcome: "selected", optionId: "allow" } }; },
+    async readTextFile() {
+      abortController.abort(); // cancelled while the read was in flight
+      return { content: readFileSync(path, "utf8") };
+    },
+    async writeTextFile() { writeCalls++; },
+  };
+  const exec = new ToolExecutor(conn as never, "s1", FULL_CAPS, abortController.signal);
+  try {
+    const result = await exec.execute("tc1", "write_file", JSON.stringify({ path, content: "must not write" }));
+    assert.match(result.content, /cancelled by turn/i);
+    assert.equal(result.outcome, "not_started");
+    assert.equal(writeCalls, 0);
+    assert.equal(readFileSync(path, "utf8"), "keep");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("write_file diffs against the client buffer when the client offers fs read and write", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "glm-executor-write-diff-client-"));
+  const path = join(dir, "out.txt");
+  writeFileSync(path, "on disk\n", "utf8");
+  const conn = createConnectionStub({ clientFileContent: "unsaved buffer\n" });
+  const exec = new ToolExecutor(conn as never, "s1", FULL_CAPS);
+  try {
+    await exec.execute("tc1", "write_file", JSON.stringify({ path, content: "new\n" }));
+    assert.equal(conn.readTextFileCalls.length, 1);
+    assert.deepEqual(conn.writeTextFileCalls.map((call) => call.content), ["new\n"]);
+    assert.deepEqual(completedDiffs(conn), [
+      [{ type: "diff", path, oldText: "unsaved buffer\n", newText: "new\n" }],
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("edit_file reports the whole file before and after as an ACP diff", async () => {
   const dir = mkdtempSync(join(tmpdir(), "glm-executor-edit-diff-"));
   const path = join(dir, "note.txt");
