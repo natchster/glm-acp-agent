@@ -37,11 +37,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stefandevo/glm-acp-agent.git"
+    "url": "git+https://github.com/natchster/glm-acp-agent.git"
   },
-  "homepage": "https://github.com/stefandevo/glm-acp-agent#readme",
+  "homepage": "https://github.com/natchster/glm-acp-agent#readme",
   "bugs": {
-    "url": "https://github.com/stefandevo/glm-acp-agent/issues"
+    "url": "https://github.com/natchster/glm-acp-agent/issues"
   },
   "author": "Stefan de Vogelaere <stefan.de.vogelaere@gmail.com>",
   "license": "Apache-2.0",
