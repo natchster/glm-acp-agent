@@ -1,6 +1,7 @@
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServer, McpServerHttp, McpServerStdio } from "@agentclientprotocol/sdk";
 import { TOOL_DEFINITIONS, type ToolDefinition } from "./definitions.js";
+import { warn } from "../llm/logger.js";
 import {
   collectToolPages,
   assertValidToolPage,
@@ -147,24 +148,38 @@ export async function connectSessionMcpServers(
   const clientsByServer: Array<ConnectedMcpClient | undefined> = new Array(servers.length);
   const discoveredTools: Array<McpTool[] | undefined> = new Array(servers.length);
   let nextServerIndex = 0;
-  let setupFailed = false;
+  let setupCancelled = false;
 
   const connectNextServer = async (): Promise<void> => {
-    while (!setupFailed) {
+    while (!setupCancelled) {
       const index = nextServerIndex++;
       if (index >= servers.length) return;
       const server = servers[index];
+      if (signal?.aborted) {
+        setupCancelled = true;
+        throw new Error("MCP session setup cancelled");
+      }
+      let client: ConnectedMcpClient | undefined;
       try {
-        if (signal?.aborted) throw new Error("MCP session setup cancelled");
-        const client = createClient(server);
+        client = createClient(server);
         clients.push(client);
         clientsByServer[index] = client;
         const tools = await client.listTools(signal);
         assertUniqueSourceNames(tools, server.name);
         discoveredTools[index] = tools;
       } catch (err) {
-        setupFailed = true;
-        throw err;
+        if (signal?.aborted) {
+          setupCancelled = true;
+          throw err;
+        }
+        // One client-supplied server that cannot start must not take the whole session down:
+        // drop it, keep the others, and say why on stderr.
+        clientsByServer[index] = undefined;
+        if (client) {
+          clients.splice(clients.indexOf(client), 1);
+          await client.dispose().catch(() => undefined);
+        }
+        warn(`Skipping MCP server "${server.name}": ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   };
@@ -176,7 +191,7 @@ export async function connectSessionMcpServers(
       const server = servers[index];
       const serverClient = clientsByServer[index];
       const tools = discoveredTools[index];
-      if (!serverClient || !tools) throw new Error(`MCP server "${server.name}" did not return a tool catalog`);
+      if (!serverClient || !tools) continue;
       for (const tool of tools) {
         const exposedName = chooseToolName(tool.name, server.name, usedNames);
         usedNames.add(exposedName);
