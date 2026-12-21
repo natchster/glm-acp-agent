@@ -331,6 +331,19 @@ export function resolveWebReaderTool(env?: NodeJS.ProcessEnv): WebToolResolution
   return resolveWebTool("reader", CODING_PLAN_PROFILES.global.webReaderMcp, env);
 }
 
+/** Replace the live API key and bearer tokens before anything is written to stderr. */
+export function redactSecrets(text: string, env?: NodeJS.ProcessEnv): string {
+  const source = envOf(env);
+  let out = text;
+  for (const name of ["Z_AI_API_KEY", "Z_AI_ORGANIZATION_ID", "Z_AI_PROJECT_ID"]) {
+    const secret = source[name];
+    if (secret && secret.length > 0) out = out.split(secret).join("****");
+  }
+  return out
+    .replace(/Bearer\s+\S+/gi, "Bearer ****")
+    .replace(/((?:api[_-]?key|access[_-]?token|secret)=)[^&\s]+/gi, "$1****");
+}
+
 export function codingPlanRegionCapability(): {
   readonly id: typeof CODING_PLAN_REGION_CAPABILITY;
   readonly regions: readonly CodingPlanRegionId[];
