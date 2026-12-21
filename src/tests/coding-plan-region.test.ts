@@ -8,12 +8,12 @@ import {
   CodingPlanConfigError,
   codingPlanInstanceId,
   codingPlanRegionCapability,
-  codingPlanVisionMode,
   enforceInstanceRegionBinding,
   resolveCodingPlanRegion,
   resolveModelEndpoint,
   resolveModelBaseUrl,
   resolveQuotaUrl,
+  resolveVision,
   resolveWebReaderTool,
   resolveWebSearchTool,
 } from "../llm/coding-plan-region.js";
@@ -188,6 +188,7 @@ test("capability prints regions and reports legacy mode", () => {
   assert.equal(capability.id, "glm-coding-plan-region-v1");
   assert.deepEqual(capability.regions, ["cn", "global"]);
   assert.equal(capability.legacyMode, true);
+  assert.equal(capability.vision, "disabled");
 });
 
 test("loopback MCP overrides are refused while the model endpoint is production", () => {
@@ -330,14 +331,16 @@ test("an instance directory is bound to one region on first use", () => {
   });
 });
 
-test("a bound cn region selects the ZHIPU vision mode; otherwise the default stays", () => {
+test("vision stays disabled while region modes are still advertised", () => {
   withEnv({ ACP_GLM_REGION: "cn" }, () => {
-    assert.equal(codingPlanVisionMode(), "ZHIPU");
-  });
-  withEnv({ ACP_GLM_REGION: "global" }, () => {
-    assert.equal(codingPlanVisionMode(), undefined);
+    const vision = resolveVision();
+    assert.equal(vision.enabled, false);
+    assert.equal(vision.mode, "ZHIPU");
+    assert.match(vision.reason ?? "", /pinned release/);
   });
   withEnv({ ACP_GLM_REGION: undefined }, () => {
-    assert.equal(codingPlanVisionMode(), undefined);
+    const vision = resolveVision();
+    assert.equal(vision.enabled, false);
+    assert.equal(vision.mode, undefined);
   });
 });

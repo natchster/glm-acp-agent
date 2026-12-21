@@ -601,12 +601,12 @@ test("StdioVisionMcpClient rejects a rediscovered catalog with duplicate tool na
 });
 
 test("the vision mode option reaches the child environment (ZHIPU vs default ZAI)", async () => {
-  for (const [visionMode, expected] of [["ZHIPU", "ZHIPU"], [undefined, "ZAI"]] as const) {
+  for (const [mode, expected] of [["ZHIPU", "ZHIPU"], [undefined, "ZAI"]] as const) {
     const { child, pushStdout, pushStderr } = makeFakeChild();
     let seenEnv: NodeJS.ProcessEnv | undefined;
     const client = new StdioVisionMcpClient({
       apiKey: "k",
-      ...(visionMode ? { visionMode } : {}),
+      ...(mode ? { mode } : {}),
       spawn: (_command, _args, options) => {
         seenEnv = options.env;
         return child as never;
@@ -623,4 +623,12 @@ test("the vision mode option reaches the child environment (ZHIPU vs default ZAI
     await client.dispose();
     await call;
   }
+});
+
+test("StdioVisionMcpClient does not start an unpinned package", async () => {
+  const client = new StdioVisionMcpClient({ apiKey: "synthetic-test-key" });
+  await assert.rejects(
+    () => client.callTool("image_analysis", { image_source: "x" }),
+    /not pinned to a verified release/,
+  );
 });
