@@ -8,11 +8,8 @@ import type { Dirent } from "node:fs";
 import { lstat, opendir, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join as pathJoin, relative, resolve as pathResolve, sep as pathSeparator } from "node:path";
 import { resolveApiKey } from "../llm/credentials.js";
-import {
-  callZaiMcpTool,
-  ZAI_WEB_READER_MCP_ENDPOINT,
-  ZAI_WEB_SEARCH_MCP_ENDPOINT,
-} from "./zai-mcp-client.js";
+import { callZaiMcpTool } from "./zai-mcp-client.js";
+import { resolveWebReaderTool, resolveWebSearchTool } from "../llm/coding-plan-region.js";
 import type { SessionMcpTools } from "./session-mcp-client.js";
 import type { VisionMcpClient } from "./vision-mcp-client.js";
 import type { SessionModeId } from "../protocol/agent.js";
@@ -1382,8 +1379,12 @@ export class ToolExecutor {
       const toolArgs: Record<string, unknown> = { query };
       if (count !== undefined) toolArgs["count"] = count;
 
+      const webSearch = resolveWebSearchTool();
+      if (!webSearch.enabled || !webSearch.endpoint) {
+        return this.failAndReturn(toolCallId, "web_search", args, webSearch.reason ?? "Web search is disabled.");
+      }
       const mcpResult = await callZaiMcpTool({
-        endpoint: ZAI_WEB_SEARCH_MCP_ENDPOINT,
+        endpoint: webSearch.endpoint,
         toolName: "webSearchPrime",
         arguments: toolArgs,
         apiKey,
@@ -1470,8 +1471,12 @@ export class ToolExecutor {
     try {
       const apiKey = requireResolvedApiKey();
 
+      const webReader = resolveWebReaderTool();
+      if (!webReader.enabled || !webReader.endpoint) {
+        return this.failAndReturn(toolCallId, "web_reader", args, webReader.reason ?? "Web reader is disabled.");
+      }
       const mcpResult = await callZaiMcpTool({
-        endpoint: ZAI_WEB_READER_MCP_ENDPOINT,
+        endpoint: webReader.endpoint,
         toolName: "webReader",
         arguments: { url, return_format: returnFormat },
         apiKey,
