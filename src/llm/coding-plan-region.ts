@@ -29,6 +29,8 @@ export interface CodingPlanProfile {
   readonly modelBaseUrl: string;
   readonly webSearchMcp: string;
   readonly webReaderMcp: string;
+  /** Official platform switch for the region. China is ZHIPU; Z.ai is ZAI. */
+  readonly visionMode: VisionPlatformMode;
 }
 
 export const CODING_PLAN_PROFILES = {
@@ -38,6 +40,7 @@ export const CODING_PLAN_PROFILES = {
     modelBaseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
     webSearchMcp: "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp",
     webReaderMcp: "https://open.bigmodel.cn/api/mcp/web_reader/mcp",
+    visionMode: "ZHIPU",
   },
   global: {
     id: "global",
@@ -45,6 +48,7 @@ export const CODING_PLAN_PROFILES = {
     modelBaseUrl: "https://api.z.ai/api/coding/paas/v4",
     webSearchMcp: "https://api.z.ai/api/mcp/web_search_prime/mcp",
     webReaderMcp: "https://api.z.ai/api/mcp/web_reader/mcp",
+    visionMode: "ZAI",
   },
 } as const satisfies Record<CodingPlanRegionId, CodingPlanProfile>;
 
@@ -71,6 +75,31 @@ export interface WebToolResolution {
   readonly enabled: boolean;
   readonly endpoint?: string;
   readonly reason?: string;
+}
+
+export type VisionPlatformMode = "ZHIPU" | "ZAI";
+
+export interface VisionResolution {
+  readonly enabled: boolean;
+  readonly mode?: VisionPlatformMode;
+  readonly reason?: string;
+}
+
+/** Vision MCP stays off. @z_ai/mcp-server has no verified pinned release. */
+export function resolveVision(env?: NodeJS.ProcessEnv): VisionResolution {
+  let mode: VisionPlatformMode | undefined;
+  try {
+    const region = resolveCodingPlanRegion(envOf(env));
+    mode = region ? CODING_PLAN_PROFILES[region].visionMode : undefined;
+  } catch {
+    mode = undefined;
+  }
+  return {
+    enabled: false,
+    ...(mode ? { mode } : {}),
+    reason:
+      "Vision MCP stays off. @z_ai/mcp-server has no verified pinned release, so the agent does not run a floating npx package. Model, quota, web search, and web reader are unchanged.",
+  };
 }
 
 function envOf(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
@@ -348,10 +377,12 @@ export function codingPlanRegionCapability(): {
   readonly id: typeof CODING_PLAN_REGION_CAPABILITY;
   readonly regions: readonly CodingPlanRegionId[];
   readonly legacyMode: true;
+  readonly vision: "disabled";
 } {
   return {
     id: CODING_PLAN_REGION_CAPABILITY,
     regions: ["cn", "global"],
     legacyMode: true,
+    vision: "disabled",
   };
 }

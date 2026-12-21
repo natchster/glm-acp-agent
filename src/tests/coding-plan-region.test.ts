@@ -13,6 +13,7 @@ import {
   resolveModelEndpoint,
   resolveModelBaseUrl,
   resolveQuotaUrl,
+  resolveVision,
   resolveWebReaderTool,
   resolveWebSearchTool,
 } from "../llm/coding-plan-region.js";
@@ -183,6 +184,7 @@ test("capability prints regions and reports legacy mode", () => {
   assert.equal(capability.id, "glm-coding-plan-region-v1");
   assert.deepEqual(capability.regions, ["cn", "global"]);
   assert.equal(capability.legacyMode, true);
+  assert.equal(capability.vision, "disabled");
 });
 
 test("instance id validates and isolates credentials and sessions", () => {
@@ -227,5 +229,19 @@ test("an instance directory is bound to one region on first use", () => {
   });
   withEnv({ ...env, ACP_GLM_REGION: "global" }, () => {
     assert.throws(() => enforceInstanceRegionBinding(), /is bound to cn/);
+  });
+});
+
+test("vision stays disabled while region modes are still advertised", () => {
+  withEnv({ ACP_GLM_REGION: "cn" }, () => {
+    const vision = resolveVision();
+    assert.equal(vision.enabled, false);
+    assert.equal(vision.mode, "ZHIPU");
+    assert.match(vision.reason ?? "", /pinned release/);
+  });
+  withEnv({ ACP_GLM_REGION: undefined }, () => {
+    const vision = resolveVision();
+    assert.equal(vision.enabled, false);
+    assert.equal(vision.mode, undefined);
   });
 });
