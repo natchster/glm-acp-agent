@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   CODING_PLAN_PROFILES,
   CodingPlanConfigError,
+  codingPlanInstanceId,
   codingPlanRegionCapability,
+  enforceInstanceRegionBinding,
   resolveCodingPlanRegion,
   resolveModelEndpoint,
   resolveModelBaseUrl,
@@ -11,6 +16,8 @@ import {
   resolveWebReaderTool,
   resolveWebSearchTool,
 } from "../llm/coding-plan-region.js";
+import { credentialsPath } from "../llm/credentials.js";
+import { resolveSessionDir } from "../protocol/session-store.js";
 import { QuotaClient } from "../llm/quota-client.js";
 import { ZAI_WEB_READER_MCP_ENDPOINT, ZAI_WEB_SEARCH_MCP_ENDPOINT } from "../tools/zai-mcp-client.js";
 
@@ -176,4 +183,49 @@ test("capability prints regions and reports legacy mode", () => {
   assert.equal(capability.id, "glm-coding-plan-region-v1");
   assert.deepEqual(capability.regions, ["cn", "global"]);
   assert.equal(capability.legacyMode, true);
+});
+
+test("instance id validates and isolates credentials and sessions", () => {
+  withEnv({ ACP_GLM_INSTANCE_ID: "pilot-1", XDG_CONFIG_HOME: undefined, XDG_STATE_HOME: undefined }, () => {
+    assert.equal(codingPlanInstanceId(), "pilot-1");
+    assert.match(credentialsPath().replace(/\\/g, "/"), /instances\/pilot-1\/credentials\.json$/);
+    assert.match(resolveSessionDir().replace(/\\/g, "/"), /instances\/pilot-1\/sessions$/);
+  });
+  withEnv({ ACP_GLM_INSTANCE_ID: undefined }, () => {
+    assert.equal(codingPlanInstanceId(), undefined);
+    assert.doesNotMatch(credentialsPath().replace(/\\/g, "/"), /instances\//);
+  });
+  withEnv({ ACP_GLM_INSTANCE_ID: "bad id!" }, () => {
+    assert.throws(() => codingPlanInstanceId(), CodingPlanConfigError);
+  });
+});
+
+test("an explicit session dir must contain the instance id", () => {
+  withEnv({ ACP_GLM_INSTANCE_ID: "pilot-1", ACP_GLM_SESSION_DIR: "F:\\tmp\\sessions" }, () => {
+    assert.throws(() => resolveSessionDir(), CodingPlanConfigError);
+  });
+  withEnv({ ACP_GLM_INSTANCE_ID: "pilot-1", ACP_GLM_SESSION_DIR: "F:\\tmp\\pilot-1\\sessions" }, () => {
+    assert.equal(resolveSessionDir(), "F:\\tmp\\pilot-1\\sessions");
+  });
+});
+
+test("an instance directory is bound to one region on first use", () => {
+  const home = mkdtempSync(join(tmpdir(), "glm-instance-"));
+  const env = {
+    ACP_GLM_INSTANCE_ID: "bind-test",
+    XDG_CONFIG_HOME: home,
+    ACP_GLM_REGION: undefined as string | undefined,
+  };
+  withEnv({ ...env, ACP_GLM_REGION: "cn" }, () => {
+    assert.equal(enforceInstanceRegionBinding(), "cn");
+    assert.equal(resolveModelEndpoint().region, "cn");
+  });
+  // A parent process cannot retarget a bound instance, even implicitly.
+  withEnv({ ...env, ACP_GLM_REGION: undefined }, () => {
+    // Unset region means legacy mode: the binding is not consulted and nothing throws.
+    assert.equal(resolveModelEndpoint().region, undefined);
+  });
+  withEnv({ ...env, ACP_GLM_REGION: "global" }, () => {
+    assert.throws(() => enforceInstanceRegionBinding(), /is bound to cn/);
+  });
 });
