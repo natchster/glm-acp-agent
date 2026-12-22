@@ -3,7 +3,7 @@ import type {
   ClientCapabilities,
   PlanEntry,
 } from "@agentclientprotocol/sdk";
-import { spawn } from "node:child_process";
+import { spawn, type SpawnOptionsWithStdioTuple } from "node:child_process";
 import type { Dirent } from "node:fs";
 import { lstat, opendir, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join as pathJoin, relative, resolve as pathResolve, sep as pathSeparator } from "node:path";
@@ -2003,6 +2003,25 @@ async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number
   return results;
 }
 
+export function buildShellSpawnOptions(
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+): SpawnOptionsWithStdioTuple<"ignore", "pipe", "pipe"> {
+  return {
+    cwd,
+    // On POSIX, detached=true makes the shell the process-group leader so
+    // background processes (nohup, disown, &) survive after sh -c exits and
+    // process.kill(-pid, signal) can target the whole group.
+    // On Windows, detached=true passes DETACHED_PROCESS instead of
+    // CREATE_NO_WINDOW, which breaks windowsHide and flashes visible console
+    // windows for sh.exe and its descendants. Windows tree termination uses
+    // taskkill /t /f and does not rely on detached.
+    detached: platform !== "win32",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  };
+}
+
 function runShellCommand(
   command: string,
   cwd: string,
@@ -2015,19 +2034,12 @@ function runShellCommand(
       reject(new Error("The operation was aborted"));
       return;
     }
-    const child = spawn("sh", ["-c", command], {
-      cwd,
-      // Run the shell in its own process group so that background processes
-      // (nohup, disown, &) survive after the main sh -c exits and don't
-      // receive signals aimed at this agent. The child must stay ref'd: while
-      // the tool call is in flight it is real pending work, and an unref'd
-      // child let the event loop drain mid-await whenever nothing else was
-      // pending (#82). Combined with the post-"exit" stream destroy below,
-      // daemons that inherit the pipes still can't keep this process alive
-      // after the shell exits.
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    // The child must stay ref'd: while the tool call is in flight it is real
+    // pending work, and an unref'd child let the event loop drain mid-await
+    // whenever nothing else was pending (#82). Combined with the post-"exit"
+    // stream destroy below, daemons that inherit the pipes still can't keep
+    // this process alive after the shell exits.
+    const child = spawn("sh", ["-c", command], buildShellSpawnOptions(cwd));
     // Register synchronously, before any cancellation listener can observe
     // the command. A normal shell exit releases background descendants; an
     // aborted/timed-out command stays owned through TERM/KILL escalation.
