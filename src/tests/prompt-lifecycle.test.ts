@@ -1361,6 +1361,34 @@ test("close during restore cancels replacement and leaves no in-memory session",
   }
 });
 
+test("newSession opens when a client-supplied MCP server cannot start", async () => {
+  const conn = connection();
+  const glm = {
+    async *streamChat(): AsyncGenerator<GlmStreamChunk> {
+      yield { text: "ok" };
+      yield { done: true, stopReason: "stop" };
+    },
+  };
+  const agent = new GlmAcpAgent(conn as never, { glm });
+  const previousFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => {
+      throw new Error("fetch failed");
+    }) as typeof fetch;
+    const { sessionId } = await agent.newSession({
+      cwd: tmpdir(),
+      mcpServers: [{ type: "http", name: "unreachable", url: "https://mcp.example.test/down", headers: [] }],
+    });
+    globalThis.fetch = previousFetch;
+    assert.equal(
+      (await agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] })).stopReason,
+      "end_turn",
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
 test("failed replacement setup keeps the original session available", async () => {
   const conn = connection();
   const storeRoot = await mkdtemp(join(tmpdir(), "glm-acp-restore-setup-failure-"));
@@ -1373,14 +1401,15 @@ test("failed replacement setup keeps the original session available", async () =
       yield { done: true, stopReason: "stop" };
     },
   };
-  const agent = new GlmAcpAgent(conn as never, { glm, sessionStore: store });
+  // A single unreachable server is now skipped, so fail the setup itself.
+  const mcpConnector = async (servers: readonly unknown[]) => {
+    if (servers.length > 0) throw new Error("synthetic MCP setup failure");
+    return new SessionMcpTools([]);
+  };
+  const agent = new GlmAcpAgent(conn as never, { glm, sessionStore: store, mcpConnector });
   const { sessionId } = await agent.newSession({ cwd: tmpdir(), mcpServers: [] });
-  const previousFetch = globalThis.fetch;
   try {
     await agent.prompt({ sessionId, prompt: [{ type: "text", text: "first" }] });
-    globalThis.fetch = (async () => {
-      throw new Error("synthetic MCP setup failure");
-    }) as typeof fetch;
     await assert.rejects(
       agent.resumeSession({
         sessionId,
@@ -1389,13 +1418,11 @@ test("failed replacement setup keeps the original session available", async () =
       }),
       /synthetic MCP setup failure/i,
     );
-    globalThis.fetch = previousFetch;
     assert.equal(
       (await agent.prompt({ sessionId, prompt: [{ type: "text", text: "after-failure" }] })).stopReason,
       "end_turn",
     );
   } finally {
-    globalThis.fetch = previousFetch;
     await rm(storeRoot, { recursive: true, force: true });
   }
 });
