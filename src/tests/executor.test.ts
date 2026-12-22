@@ -3328,7 +3328,8 @@ test("image_analysis is unavailable when no vision client is configured", async 
     "image_analysis",
     JSON.stringify({ image_source: "/tmp/x.png" })
   );
-  assert.match(result.content, /vision[^.]*not configured/i);
+  assert.match(result.content, /vision is disabled/i);
+  assert.match(result.content, /pinned release/i);
 });
 
 // ---------------------------------------------------------------------------
