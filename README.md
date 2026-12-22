@@ -178,7 +178,10 @@ Quota queries use the existing `Z_AI_API_KEY` / `--setup` credentials and
 The origin follows `ACP_GLM_BASE_URL`: only HTTPS on `api.z.ai`,
 `open.bigmodel.cn`, and `dev.bigmodel.cn` is supported. Custom proxies, custom
 ports, and redirects are rejected for quota lookup; no key is sent to them.
-This does not change model endpoint configuration.
+This does not change model endpoint configuration. With `ACP_GLM_REGION` set
+(see [docs/CODING_PLAN_REGIONS.md](docs/CODING_PLAN_REGIONS.md)) the quota
+origin is narrowed to the selected region's host, pay-as-you-go paths are
+refused, and quota traffic bypasses `HTTP_PROXY`.
 
 #### Team-seat API keys
 
@@ -402,7 +405,8 @@ The agent reads its configuration from environment variables, plus an optional c
 | `Z_AI_PROJECT_ID` | No | — | Team-seat project ID override (`projectType: 2`), used only for quota lookup. Set together with `Z_AI_ORGANIZATION_ID`. |
 | `ACP_GLM_MODEL` | No | `glm-5.4` | Default GLM model for new sessions |
 | `ACP_GLM_AVAILABLE_MODELS` | No | built-in list | Comma-separated list of model ids advertised in `session/set_model` |
-| `ACP_GLM_BASE_URL` | No | `https://api.z.ai/api/coding/paas/v4` | Override the API base URL |
+| `ACP_GLM_REGION` | No | unset | `cn` or `global`; binds every Coding Plan surface to that region's documented endpoints (see [docs/CODING_PLAN_REGIONS.md](docs/CODING_PLAN_REGIONS.md)). Unset keeps the default behavior exactly as documented below. |
+| `ACP_GLM_BASE_URL` | No | `https://api.z.ai/api/coding/paas/v4` | Override the API base URL. With `ACP_GLM_REGION` set, it must be that region's Coding Plan URL or a loopback mock; pay-as-you-go URLs and the other region are refused. |
 | `ACP_GLM_MAX_TOKENS` | No | `32768` | Cap on `max_tokens` for each completion. Invalid values fall back to the default with a stderr warning. |
 | `ACP_GLM_MAX_TURNS` | No | `100` | Max model turns per prompt (also settable via `--max-turns`). The final turn's tool calls still run and their results are saved |
 | `ACP_GLM_GOAL_MAX_ROUNDS` | No | `20` | Continuation rounds a `/goal` may run per activation before it pauses itself. Invalid values fall back to the default with a stderr warning. |
