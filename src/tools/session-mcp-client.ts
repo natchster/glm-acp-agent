@@ -187,6 +187,10 @@ export async function connectSessionMcpServers(
   try {
     const workerCount = Math.min(MAX_CONCURRENT_MCP_SERVER_STARTUPS, servers.length);
     await Promise.all(Array.from({ length: workerCount }, () => connectNextServer()));
+    // A worker disposing a skipped server while the caller aborted leaves the loop through
+    // the end-of-list exit, which never observes the abort. Check again before handing out
+    // the healthy clients, so they are disposed instead of surviving a cancelled setup.
+    if (signal?.aborted) throw new Error("MCP session setup cancelled");
     for (let index = 0; index < servers.length; index += 1) {
       const server = servers[index];
       const serverClient = clientsByServer[index];
@@ -689,13 +693,16 @@ export class StdioMcpClient implements ConnectedMcpClient {
     if (platform !== "win32" || !needsWindowsShim(command)) {
       return { command, args };
     }
-    for (const token of [command, ...args]) {
-      if (CMD_METACHARACTERS.test(token)) {
-        throw new Error(
-          `MCP ${this.server.name} startup failed: unsafe token for the cmd.exe launch of \`${command}\` ` +
-            `(contains a shell metacharacter): ${token}`
-        );
-      }
+    // A rejected argument is never echoed: client-supplied args can carry a password, and
+    // this error reaches stderr whenever the server is skipped.
+    for (const [index, token] of [command, ...args].entries()) {
+      const metacharacter = token.match(CMD_METACHARACTERS)?.[0];
+      if (!metacharacter) continue;
+      const which = index === 0 ? "the command" : `argument ${index}`;
+      throw new Error(
+        `MCP ${this.server.name} startup failed: unsafe token for the cmd.exe launch of \`${command}\` ` +
+          `(${which} contains the shell metacharacter ${JSON.stringify(metacharacter)})`
+      );
     }
     const comSpec = this.opts.comSpec ?? process.env["ComSpec"] ?? "cmd.exe";
     // Quote whitespace tokens (cmd.exe must keep them as one argv entry) and empty
