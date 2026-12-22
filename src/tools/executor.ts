@@ -130,6 +130,12 @@ function abortedError(): Error {
   return new Error(ABORTED_MESSAGE);
 }
 
+/** ENOENT from disk, or ACP resource-not-found (-32002) from the client. */
+function isNotFoundError(err: unknown): boolean {
+  if (!isRecord(err)) return false;
+  return err["code"] === "ENOENT" || err["code"] === -32002;
+}
+
 /** Count non-overlapping literal matches; snippet must be non-empty. */
 function countNonOverlappingMatches(text: string, snippet: string): number {
   let count = 0;
@@ -831,6 +837,17 @@ export class ToolExecutor {
       if (this.signal?.aborted) {
         return this.cancelledEditOutcome(toolCallId, "Write cancelled by turn.");
       }
+      // Old contents for the diff: null only for a missing file, undefined
+      // (no diff) when the read fails for any other reason.
+      let previous: string | null | undefined;
+      try {
+        previous = await this.performRead(absolutePath);
+      } catch (err) {
+        previous = isNotFoundError(err) ? null : undefined;
+      }
+      if (this.signal?.aborted) {
+        return this.cancelledEditOutcome(toolCallId, "Write cancelled by turn.");
+      }
       await this.performWrite(absolutePath, content);
 
       await this.connection.sessionUpdate({
@@ -840,6 +857,9 @@ export class ToolExecutor {
           toolCallId,
           status: "completed",
           rawOutput: { success: true },
+          ...(previous !== undefined
+            ? { content: [{ type: "diff", path: absolutePath, oldText: previous, newText: content }] }
+            : {}),
         },
       });
 
@@ -1070,7 +1090,9 @@ export class ToolExecutor {
       if (this.signal?.aborted) {
         return this.cancelledEditOutcome(toolCallId, "Edit cancelled by turn.");
       }
-      await this.performWrite(absolutePath, latest.replace(oldText, () => newText));
+      // Whole file before and after, so the client's diff has real line numbers.
+      const updated = latest.replace(oldText, () => newText);
+      await this.performWrite(absolutePath, updated);
 
       await this.connection.sessionUpdate({
         sessionId: this.sessionId,
@@ -1079,6 +1101,7 @@ export class ToolExecutor {
           toolCallId,
           status: "completed",
           rawOutput: { success: true },
+          content: [{ type: "diff", path: absolutePath, oldText: latest, newText: updated }],
         },
       });
 
