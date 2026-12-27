@@ -192,9 +192,14 @@ export class ModelStreamIdleTimeoutError extends Error {
  * OpenAI SDK's parser drops before they can become chunks) never looks idle.
  * One instance per `streamChat` call; the watchdog binds and unbinds itself
  * around each read.
+ *
+ * Once the terminal frame arrived the relay is frozen: keep-alives can no
+ * longer extend the deadline, and the trailing usage frame and close get one
+ * bounded window instead of the full thinking budget.
  */
 class StreamLiveness {
   private touch: (() => void) | undefined;
+  private trailingTimeoutMs: number | undefined;
 
   bind(touch: () => void): void {
     this.touch = touch;
@@ -204,8 +209,17 @@ class StreamLiveness {
     this.touch = undefined;
   }
 
+  freeze(trailingTimeoutMs: number): void {
+    this.trailingTimeoutMs = trailingTimeoutMs;
+  }
+
+  /** Silence window for the read being armed. */
+  window(timeoutMs: number): number {
+    return this.trailingTimeoutMs ?? timeoutMs;
+  }
+
   activity(): void {
-    this.touch?.();
+    if (this.trailingTimeoutMs === undefined) this.touch?.();
   }
 }
 
@@ -313,6 +327,12 @@ interface ProviderPool {
 /** Default base URL for the Z.AI / Zhipu OpenAI-compatible API (Coding endpoint). */
 const DEFAULT_BASE_URL = "https://api.z.ai/api/coding/paas/v4";
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
+/**
+ * After the terminal frame only the trailing usage frame and the close are
+ * still awaited, so they get this window rather than the full thinking budget.
+ * Never longer than the stream's own idle deadline.
+ */
+const TRAILING_FRAME_TIMEOUT_MS = 30_000;
 
 /** Default GLM model when neither client nor user has chosen one. */
 export const DEFAULT_MODEL = "glm-5.4";
@@ -765,6 +785,9 @@ export class GlmClient {
           if (choice.finish_reason) {
             lastFinishReason = choice.finish_reason;
             terminalChoiceSeen = true;
+            // From here on only usage and the close can arrive; keep-alives
+            // must not hold the finished reply open indefinitely.
+            liveness.freeze(Math.min(TRAILING_FRAME_TIMEOUT_MS, idleTimeoutMs));
           }
         }
 
@@ -908,7 +931,7 @@ async function* readWithIdleTimeout<T>(
         const arm = () => {
           if (settled) return;
           clearTimeout(timer);
-          timer = setTimeout(fire, timeoutMs);
+          timer = setTimeout(fire, liveness.window(timeoutMs));
         };
         // Wire bytes restart the silence window even when they carry no
         // parseable SSE event.

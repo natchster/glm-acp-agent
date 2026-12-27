@@ -965,6 +965,41 @@ test("a stream that goes silent after its terminal frame completes instead of fa
   }
 });
 
+test("keep-alives after the terminal frame do not hold the finished reply open", { timeout: 10_000 }, async () => {
+  // A proxy that keeps pinging past finish_reason but never sends usage or
+  // closes must not extend the deadline: the trailing read gets one bounded
+  // window (here the stream's own 200ms) and then the turn is completed.
+  const server = await listenLocal((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "complete" }, finish_reason: "stop" }] })}\n\n`);
+    res.flushHeaders();
+    const ping = setInterval(() => {
+      if (!res.destroyed) res.write(": keep-alive\n\n");
+    }, 20);
+    res.on("close", () => clearInterval(ping));
+    res.on("error", () => undefined);
+  });
+  const restore = withSavedEnv({ Z_AI_API_KEY: "test-key", ACP_GLM_BASE_URL: server.baseURL });
+  const client = new GlmClient();
+  try {
+    const startedAt = Date.now();
+    const chunks: GlmStreamChunk[] = [];
+    for await (const chunk of client.streamChat([], undefined, { model: "glm-5.3", idleTimeoutMs: 200 })) {
+      chunks.push(chunk);
+    }
+    const elapsed = Date.now() - startedAt;
+    assert.equal(chunks.find((chunk) => chunk.text)?.text, "complete");
+    assert.equal(chunks.at(-1)?.stopReason, "stop");
+    // Many pings fit inside the window; without the freeze the stream would
+    // never end and this would hit the test timeout instead.
+    assert.ok(elapsed < 3_000, `trailing wait took ${elapsed}ms`);
+  } finally {
+    await clientInternals(client).dispatcher.destroy().catch(() => undefined);
+    restore();
+    await server.close();
+  }
+});
+
 test("SSE keep-alive comments count as stream activity and keep the idle watchdog from firing", async () => {
   // The OpenAI SDK drops `:` comment lines before they become chunks. With
   // chunk-level liveness a provider that pings while thinking looks idle; the
