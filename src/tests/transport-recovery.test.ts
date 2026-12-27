@@ -1284,3 +1284,75 @@ test("an HTTP provider error still fails the prompt", async () => {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test("a silent model stream emits a waiting status line per heartbeat interval without touching the transcript", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "glm-heartbeat-"));
+  const store = new SessionStore(join(cwd, "sessions"));
+  const thoughts: string[] = [];
+  const texts: string[] = [];
+  const agent = new GlmAcpAgent({
+    sessionUpdate: async (update: { update: { sessionUpdate: string; content?: { text?: string } } }) => {
+      if (update.update.sessionUpdate === "agent_thought_chunk") thoughts.push(update.update.content?.text ?? "");
+      if (update.update.sessionUpdate === "agent_message_chunk") texts.push(update.update.content?.text ?? "");
+    },
+  } as never, {
+    sessionStore: store,
+    visionClient: null,
+    streamHeartbeatMs: 20,
+    glm: {
+      async *streamChat(): AsyncGenerator<GlmStreamChunk> {
+        yield { text: "first" };
+        // Several heartbeat intervals of silence; far below any idle deadline.
+        await new Promise((resolve) => setTimeout(resolve, 70));
+        yield { text: "second" };
+        yield { done: true, stopReason: "stop" };
+      },
+    },
+  });
+  const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+  try {
+    const result = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    assert.equal(result.stopReason, "end_turn");
+    assert.deepEqual(texts, ["first", "second"]);
+    assert.ok(thoughts.length >= 2, thoughts.join("\n"));
+    assert.ok(
+      thoughts.every((text) => /^Still waiting for the model \(\d+s without output\)…$/.test(text)),
+      thoughts.join("\n"),
+    );
+    // The status is live-only: nothing of it reaches the stored history.
+    assert.equal(JSON.stringify(store.load(sessionId)?.messages).includes("Still waiting"), false);
+  } finally {
+    await agent.closeSession({ sessionId });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the stream heartbeat is disabled with streamHeartbeatMs: 0", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "glm-heartbeat-off-"));
+  const thoughts: string[] = [];
+  const agent = new GlmAcpAgent({
+    sessionUpdate: async (update: { update: { sessionUpdate: string } }) => {
+      if (update.update.sessionUpdate === "agent_thought_chunk") thoughts.push("thought");
+    },
+  } as never, {
+    sessionStore: null,
+    visionClient: null,
+    streamHeartbeatMs: 0,
+    glm: {
+      async *streamChat(): AsyncGenerator<GlmStreamChunk> {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        yield { text: "late" };
+        yield { done: true, stopReason: "stop" };
+      },
+    },
+  });
+  const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+  try {
+    const result = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    assert.equal(result.stopReason, "end_turn");
+    assert.deepEqual(thoughts, []);
+  } finally {
+    await agent.closeSession({ sessionId });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

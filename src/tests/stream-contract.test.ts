@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { GlmClient, ModelStreamIdleTimeoutError, type GlmStreamChunk } from "../llm/glm-client.js";
 import { GlmAcpAgent } from "../protocol/agent.js";
 import { SessionStore } from "../protocol/session-store.js";
-import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 
 async function withProvider(
   frames: unknown[], run: (client: GlmClient, requests: unknown[]) => Promise<void>,
@@ -307,16 +306,79 @@ test("incomplete HTTP response preserves partial text for close and restore", as
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
-test("agent-level idle timeout retains partial text, preserves the checkpoint, and recovers", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "glm-idle-agent-flow-"));
+test("a silent provider stream with no reply is retried once before the turn succeeds", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "glm-idle-retry-"));
   const store = new SessionStore(join(cwd, "sessions"));
-  interface RecordedUpdate {
-    update: { sessionUpdate: string; content?: { type: string; text?: string } };
-  }
-  const updates: RecordedUpdate[] = [];
+  const updates: Array<{ sessionUpdate: string; content?: { type: string; text?: string } }> = [];
+  const requests: unknown[][] = [];
   let streamCall = 0;
   const agent = new GlmAcpAgent({
-    sessionUpdate: async (update: RecordedUpdate) => { updates.push(update); },
+    sessionUpdate: async (update: { update: { sessionUpdate: string; content?: { type: string; text?: string } } }) => {
+      updates.push(update.update);
+    },
+  } as never, {
+    sessionStore: store,
+    visionClient: null,
+    glm: {
+      async *streamChat(messages: unknown[]): AsyncGenerator<GlmStreamChunk> {
+        streamCall += 1;
+        requests.push(messages.map(message => structuredClone(message)));
+        if (streamCall === 1) {
+          yield { text: "checkpoint response" };
+          yield { done: true, stopReason: "stop" };
+          return;
+        }
+        if (streamCall === 2) {
+          // Reasoning started, then the wire went silent with no reply text.
+          yield { thinking: "let me think" };
+          throw new ModelStreamIdleTimeoutError("No provider stream data for 25ms");
+        }
+        yield { text: "recovered response" };
+        yield { done: true, stopReason: "stop" };
+      },
+    },
+  });
+  let sessionId: string | undefined;
+  try {
+    sessionId = (await agent.newSession({ cwd, mcpServers: [] })).sessionId;
+    const healthy = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "first" }] });
+    assert.equal(healthy.stopReason, "end_turn");
+    const checkpoint = structuredClone(store.load(sessionId));
+    assert.ok(checkpoint);
+
+    // The retry re-sends the same request; the user never sees a failure.
+    const retried = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "second" }] });
+    assert.equal(retried.stopReason, "end_turn");
+    assert.equal(streamCall, 3);
+    assert.deepEqual(requests[2], requests[1]);
+    const texts = updates.flatMap(update => update.content?.text ? [update.content.text] : []);
+    assert.ok(texts.includes("The model stopped responding; retrying once…"));
+    assert.ok(!texts.some(text => text.includes("[error]")), texts.join("\n"));
+
+    // Only the recovered reply is in history; the interrupted reasoning is not.
+    const persisted = store.load(sessionId);
+    assert.ok(persisted?.messages.some(
+      message => message.role === "assistant" && message.content === "recovered response",
+    ));
+    assert.ok(!persisted?.messages.some(
+      message => message.role === "assistant" && String(message.content).includes("let me think"),
+    ));
+    assert.ok(!JSON.stringify(persisted).includes("reasoning_content"));
+  } finally {
+    if (sessionId) await agent.closeSession({ sessionId });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a silent provider stream after a reply started keeps the text and ends the turn as cancelled", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "glm-idle-keep-work-"));
+  const store = new SessionStore(join(cwd, "sessions"));
+  const updates: Array<{ sessionUpdate: string; content?: { type: string; text?: string } }> = [];
+  let streamCall = 0;
+  const agent = new GlmAcpAgent({
+    sessionUpdate: async (update: { update: { sessionUpdate: string; content?: { type: string; text?: string } } }) => {
+      updates.push(update.update);
+    },
   } as never, {
     sessionStore: store,
     visionClient: null,
@@ -329,57 +391,88 @@ test("agent-level idle timeout retains partial text, preserves the checkpoint, a
           return;
         }
         if (streamCall === 2) {
-          yield { text: "partial output" };
           // Mirror the GlmClient watchdog: silence on the wire, then the
           // idle-timeout rejection mid-turn with text already delivered.
-          await new Promise(resolve => setTimeout(resolve, 25));
+          yield { text: "partial output" };
           throw new ModelStreamIdleTimeoutError("No provider stream data for 25ms");
         }
-        yield { text: "recovered response" };
+        yield { text: "after silence" };
         yield { done: true, stopReason: "stop" };
       },
     },
   });
   let sessionId: string | undefined;
   try {
-    await agent.initialize({ protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} });
-    ({ sessionId } = await agent.newSession({ cwd, mcpServers: [] }));
-
-    // Prompt #1 completes and becomes the durable on-disk checkpoint.
+    sessionId = (await agent.newSession({ cwd, mcpServers: [] })).sessionId;
     const healthy = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "first" }] });
     assert.equal(healthy.stopReason, "end_turn");
     const checkpoint = structuredClone(store.load(sessionId));
     assert.ok(checkpoint);
 
-    // Prompt #2 stalls mid-turn and rejects with the idle-timeout error.
-    await assert.rejects(
-      agent.prompt({ sessionId, prompt: [{ type: "text", text: "second" }] }),
-      (error: unknown) => error instanceof ModelStreamIdleTimeoutError,
-    );
+    // Text had already streamed, so the turn is not retried (the client would
+    // see it twice): it ends as cancelled with the partial reply kept.
+    const stalled = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "second" }] });
+    assert.equal(stalled.stopReason, "cancelled");
+    assert.equal(streamCall, 2);
+    const texts = updates.flatMap(update => update.content?.text ? [update.content.text] : []);
+    assert.ok(texts.includes("partial output"));
+    assert.ok(texts.some(text => text.includes("The model stopped responding. Send a message to continue.")));
+    assert.ok(!texts.some(text => text.includes("[error]")), texts.join("\n"));
+    assert.notDeepEqual(store.load(sessionId), checkpoint);
 
-    // The client saw the partial text that was already streamed, plus the
-    // surfaced [error] chunk describing the watchdog abort.
-    const chunkTexts = updates
-      .filter(update => update.update.sessionUpdate === "agent_message_chunk")
-      .map(update => update.update.content?.text ?? "");
-    assert.ok(chunkTexts.some(text => text.includes("partial output")));
-    assert.ok(chunkTexts.some(text => text.includes("[error] No provider stream data for 25ms")));
-
-    // The stalled turn never corrupted or overwrote the last valid checkpoint.
-    assert.deepEqual(store.load(sessionId), checkpoint);
-
-    // Prompt #3 succeeds and its recovered turn lands in the next checkpoint.
-    const recovered = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "third" }] });
-    assert.equal(recovered.stopReason, "end_turn");
+    // The next prompt continues the same session with the partial reply kept.
+    const resumed = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "third" }] });
+    assert.equal(resumed.stopReason, "end_turn");
     const persisted = store.load(sessionId);
-    assert.ok(persisted?.messages.some(
-      message => message.role === "assistant" && message.content === "recovered response",
-    ));
     assert.ok(persisted?.messages.some(
       message => message.role === "assistant" && message.content === "partial output",
     ));
+    assert.ok(persisted?.messages.some(
+      message => message.role === "assistant" && message.content === "after silence",
+    ));
   } finally {
     if (sessionId) await agent.closeSession({ sessionId });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("two silent provider streams in a row end the prompt as cancelled with the notice stored", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "glm-idle-twice-"));
+  const store = new SessionStore(join(cwd, "sessions"));
+  const notices: string[] = [];
+  let streamCall = 0;
+  const agent = new GlmAcpAgent({
+    sessionUpdate: async (update: { update: { sessionUpdate: string; content?: { text?: string } } }) => {
+      if (update.update.sessionUpdate === "agent_message_chunk" && update.update.content?.text) {
+        notices.push(update.update.content.text);
+      }
+    },
+  } as never, {
+    sessionStore: store,
+    visionClient: null,
+    glm: {
+      async *streamChat(): AsyncGenerator<GlmStreamChunk> {
+        streamCall += 1;
+        if (streamCall <= 2) throw new ModelStreamIdleTimeoutError("No provider stream data for 25ms");
+        yield { text: "unreachable" };
+        yield { done: true, stopReason: "stop" };
+      },
+    },
+  });
+  const sessionId = (await agent.newSession({ cwd, mcpServers: [] })).sessionId;
+  try {
+    const result = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    assert.equal(result.stopReason, "cancelled");
+    assert.equal(streamCall, 2, "one retry, then the turn ends");
+    assert.ok(notices.some(text => text.includes("The model stopped responding before a reply was saved.")));
+    const saved = store.load(sessionId);
+    assert.deepEqual(
+      saved?.messages.filter(message => message.role !== "system").map(message => message.role),
+      ["user", "assistant"],
+    );
+    assert.equal(saved?.messages.at(-1)?.content, "The model stopped responding before a reply was saved. Your message is still in the session. Send another message to continue.");
+  } finally {
+    await agent.closeSession({ sessionId });
     rmSync(cwd, { recursive: true, force: true });
   }
 });

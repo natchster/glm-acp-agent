@@ -1,6 +1,7 @@
 import OpenAI from "openai";
 import type { ChatCompletionAssistantMessageParam, ChatCompletionMessageParam, ChatCompletionTool } from "openai/resources/index.js";
 import type { ModelInfo, Usage } from "@agentclientprotocol/sdk";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Agent, fetch as undiciFetch, type Dispatcher } from "undici";
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../tools/definitions.js";
 import { resolveApiKey } from "./credentials.js";
@@ -185,6 +186,36 @@ export class ModelStreamIdleTimeoutError extends Error {
 }
 
 /**
+ * Relays wire activity to the idle watchdog of the stream currently being
+ * read. The watchdog re-arms its silence window on every byte, so a provider
+ * that keeps the connection alive while thinking (SSE comment lines, which the
+ * OpenAI SDK's parser drops before they can become chunks) never looks idle.
+ * One instance per `streamChat` call; the watchdog binds and unbinds itself
+ * around each read.
+ */
+class StreamLiveness {
+  private touch: (() => void) | undefined;
+
+  bind(touch: () => void): void {
+    this.touch = touch;
+  }
+
+  unbind(): void {
+    this.touch = undefined;
+  }
+
+  activity(): void {
+    this.touch?.();
+  }
+}
+
+/**
+ * Carries a `streamChat` call's liveness to the fetch that serves it. The SDK
+ * owns the call chain between the two, so the context travels with it.
+ */
+const streamLiveness = new AsyncLocalStorage<StreamLiveness>();
+
+/**
  * Retries on one provider request. This is the OpenAI client's `maxRetries`:
  * the initial open plus two retries, for connection failures and for HTTP
  * 408, 409, 429, and 5xx. There is no second loop around the client — that
@@ -206,11 +237,14 @@ const TRANSPORT_CAUSE_CODES = new Set([
 ]);
 
 /**
- * A provider call failed before any HTTP status arrived.
+ * A provider call failed as a transport drop rather than a provider response.
  *
- * `APIConnectionError` is the OpenAI SDK's message for that case ("Connection
- * error."). A socket reset while the body is already streaming surfaces as the
- * raw cause code instead, and still means this client should not be reused.
+ * `APIConnectionError` is the OpenAI SDK's message for a failure before any
+ * HTTP status arrived ("Connection error."). A socket reset while the body is
+ * already streaming surfaces as the raw cause code instead, and still means
+ * this client should not be reused. A stream that went silent past the idle
+ * watchdog is the same kind of failure for the caller: the wire stopped
+ * delivering and the pool should not be reused.
  * An error that carries an HTTP status is a provider response, not a drop.
  * Status is checked first: `APIConnectionError` is an `APIError` and can
  * carry a numeric `status`, and that response must not be treated as a drop.
@@ -219,6 +253,7 @@ export function isRecoverableTransportError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   if (numericHttpStatus(err) !== undefined) return false;
   if (err instanceof OpenAI.APIConnectionError) return true;
+  if (err instanceof ModelStreamIdleTimeoutError) return true;
   let current: unknown = err;
   for (let depth = 0; depth < 6 && current && typeof current === "object"; depth++) {
     if (numericHttpStatus(current) !== undefined) return false;
@@ -569,7 +604,7 @@ export class GlmClient {
       if (!response.ok && isSdkRetryableStatus(response.status)) {
         warn(`provider request attempt ${attempt} failed: status=${response.status}`);
       }
-      return response as unknown as Response;
+      return trackWireActivity(response as unknown as Response, streamLiveness.getStore());
     } catch (err) {
       const code = transportCauseCode(err);
       warn(`provider request attempt ${attempt} failed: code=${code ?? "unknown"}`);
@@ -621,20 +656,25 @@ export class GlmClient {
     // share `PROVIDER_MAX_RETRIES`. A body that has already started is outside
     // that loop; a mid-stream socket reset discards the pool below and is not
     // opened again.
+    // One liveness relay per call: the watchdog re-arms on wire bytes that the
+    // fetch layer reports through it, so SSE keep-alives count as activity.
+    const liveness = new StreamLiveness();
     let stream: Awaited<ReturnType<typeof this.client.chat.completions.create>>;
     try {
-      stream = await this.client.chat.completions.create(
-        {
-          model,
-          messages,
-          ...(tools ? { tools, tool_choice: "auto" as const } : {}),
-          stream: true,
-          // Always ask the API to include final usage in the streaming response.
-          stream_options: { include_usage: true },
-          max_tokens: this.maxTokens,
-          ...extraBody,
-        },
-        { signal }
+      stream = await streamLiveness.run(liveness, () =>
+        this.client.chat.completions.create(
+          {
+            model,
+            messages,
+            ...(tools ? { tools, tool_choice: "auto" as const } : {}),
+            stream: true,
+            // Always ask the API to include final usage in the streaming response.
+            stream_options: { include_usage: true },
+            max_tokens: this.maxTokens,
+            ...extraBody,
+          },
+          { signal }
+        )
       );
     } catch (err) {
       // Replace the client after the retry budget is spent, so a later prompt
@@ -654,6 +694,7 @@ export class GlmClient {
       stream as AsyncIterable<unknown> & { controller?: AbortController },
       signal,
       idleTimeoutMs,
+      liveness,
     );
 
     // Tool call deltas arrive interleaved across chunks; assemble by index.
@@ -765,7 +806,12 @@ export class GlmClient {
       }
     } catch (err) {
       if (isRecoverableTransportError(err)) this.discardTransport();
-      throw err;
+      // A provider that already sent its terminal choice and then went silent
+      // only withheld the trailing usage frame or the connection close. The
+      // reply is complete, so the turn is finished instead of failed; only
+      // the usage for this call is lost.
+      if (!(err instanceof ModelStreamIdleTimeoutError) || !terminalChoiceSeen) throw err;
+      debug("streamChat: provider went silent after the terminal frame; completing without trailing usage");
     }
 
     signal?.throwIfAborted();
@@ -792,11 +838,36 @@ function parseIntEnv(name: string, fallback: number): number {
   warn(`invalid ${name} value "${raw}"; falling back to ${fallback}`);
   return fallback;
 }
+
+/**
+ * Count every byte read from the provider as stream activity, ahead of SSE
+ * parsing. The SDK drops keep-alive comment lines before they become chunks,
+ * so chunk-level liveness alone would fail a provider that is alive but still
+ * thinking. Everything else about the response is preserved for the SDK.
+ */
+function trackWireActivity(response: Response, liveness: StreamLiveness | undefined): Response {
+  if (!liveness || !response.body) return response;
+  const body = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        liveness.activity();
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 /** Bound only provider reads; yielded items leave the timer stopped during ACP backpressure. */
 async function* readWithIdleTimeout<T>(
   stream: AsyncIterable<T> & { controller?: AbortController },
   signal: AbortSignal | undefined,
   timeoutMs: number,
+  liveness: StreamLiveness,
 ): AsyncGenerator<T> {
   const iterator = stream[Symbol.asyncIterator]();
   let completed = false;
@@ -806,9 +877,11 @@ async function* readWithIdleTimeout<T>(
       const next = Promise.resolve().then(() => iterator.next());
       const result = await new Promise<IteratorResult<T>>((resolve, reject) => {
         let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
         const cleanup = () => {
           clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
+          liveness.unbind();
         };
         const rejectForAbort = () => settleReject(abortError(signal!));
         const settleResolve = (value: IteratorResult<T>) => {
@@ -825,13 +898,22 @@ async function* readWithIdleTimeout<T>(
           reject(signal?.aborted ? abortError(signal) : reason);
         };
         const onAbort = () => rejectForAbort();
-        const timer = setTimeout(() => {
+        const fire = () => {
           if (signal?.aborted) {
             rejectForAbort();
             return;
           }
           settleReject(new ModelStreamIdleTimeoutError(`No provider stream data for ${timeoutMs}ms`));
-        }, timeoutMs);
+        };
+        const arm = () => {
+          if (settled) return;
+          clearTimeout(timer);
+          timer = setTimeout(fire, timeoutMs);
+        };
+        // Wire bytes restart the silence window even when they carry no
+        // parseable SSE event.
+        liveness.bind(arm);
+        arm();
         signal?.addEventListener("abort", onAbort, { once: true });
         if (signal?.aborted) rejectForAbort();
         next.then(settleResolve, settleReject);
