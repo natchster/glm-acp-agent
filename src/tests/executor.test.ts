@@ -11,7 +11,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeCredentials } from "../llm/credentials.js";
 import { takeUtf8Prefix } from "../tools/tool-output.js";
-import { ToolExecutor, formatDirectoryListing, isProcessGroupAlive } from "../tools/executor.js";
+import { ToolExecutor, buildShellSpawnOptions, formatDirectoryListing, isProcessGroupAlive } from "../tools/executor.js";
 import type { ResourceLimits } from "../tools/resource-limits.js";
 import type { VisionMcpClient } from "../tools/vision-mcp-client.js";
 
@@ -2342,6 +2342,22 @@ test(
     assert.equal(isProcessGroupAlive(undefined), false, "missing pid reported alive");
   }
 );
+
+test("buildShellSpawnOptions hides console windows on Windows and preserves detached groups on POSIX", () => {
+  const winOpts = buildShellSpawnOptions("C:\\work", "win32");
+  assert.equal(winOpts.cwd, "C:\\work");
+  assert.equal(winOpts.detached, false);
+  assert.equal(winOpts.windowsHide, true);
+  assert.deepEqual(winOpts.stdio, ["ignore", "pipe", "pipe"]);
+
+  for (const platform of ["linux", "darwin"] as const) {
+    const posixOpts = buildShellSpawnOptions("/tmp/work", platform);
+    assert.equal(posixOpts.cwd, "/tmp/work");
+    assert.equal(posixOpts.detached, true);
+    assert.equal(posixOpts.windowsHide, true);
+    assert.deepEqual(posixOpts.stdio, ["ignore", "pipe", "pipe"]);
+  }
+});
 
 // The helpers run serially inside one test, so the test timeout must exceed
 // attempts × per-helper budget — otherwise a loaded runner can kill the test
