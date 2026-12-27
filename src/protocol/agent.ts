@@ -45,6 +45,7 @@ import {
   isVisionNativeModel,
   ERR_CONTEXT_OVERFLOW,
   isRecoverableTransportError,
+  ModelStreamIdleTimeoutError,
   getThoughtLevels,
   resolveThoughtLevel,
   isThoughtLevel,
@@ -385,6 +386,11 @@ export interface GlmAcpAgentOptions {
   mcpConnector?: (servers: Parameters<typeof connectSessionMcpServers>[0], signal?: AbortSignal) => Promise<SessionMcpTools>;
   /** Test-only override for the bounded shutdown prompt-drain deadline. */
   shutdownDrainTimeoutMs?: number;
+  /**
+   * Silence cadence for the "still waiting" status sent while a model stream
+   * produces no output. `0` disables it. Defaults to 30 seconds.
+   */
+  streamHeartbeatMs?: number;
 }
 
 /**
@@ -510,6 +516,22 @@ const CONNECTION_LOST_NO_REPLY =
   "Connection lost before a reply was saved. Your message is still in the session. Send another message to continue.";
 const CONNECTION_LOST_KEEP_WORK =
   "Connection lost. Send a message to continue.";
+/**
+ * The same two sentences for a provider that stayed connected but sent
+ * nothing past the stream idle watchdog. A drop and a silent stall end the
+ * turn identically; only the reason shown to the user differs.
+ */
+const PROVIDER_SILENT_NO_REPLY =
+  "The model stopped responding before a reply was saved. Your message is still in the session. Send another message to continue.";
+const PROVIDER_SILENT_KEEP_WORK =
+  "The model stopped responding. Send a message to continue.";
+
+/**
+ * How long a model stream may stay silent before the client is told the
+ * agent is still waiting. Only a status line: it neither extends the stream
+ * idle deadline nor touches the transcript.
+ */
+const DEFAULT_STREAM_HEARTBEAT_MS = 30_000;
 
 export class GlmAcpAgent implements Agent {
   private sessions: Map<string, SessionState> = new Map();
@@ -530,6 +552,8 @@ export class GlmAcpAgent implements Agent {
   private _visionClient: VisionMcpClient | null;
   private visionClientExplicit: boolean;
   private sessionDrainTimeoutMs: number;
+  /** Silence cadence for the stream heartbeat; `0` disables it. */
+  private streamHeartbeatMs: number;
   private connectMcpServers: typeof connectSessionMcpServers;
   private transitions = new Map<string, SessionTransition>();
   private readonly mcpConnector: NonNullable<GlmAcpAgentOptions["mcpConnector"]>;
@@ -569,6 +593,7 @@ export class GlmAcpAgent implements Agent {
     this.mcpConnector = options.mcpConnector ?? options.connectSessionMcpServers ?? connectSessionMcpServers;
     this.connectMcpServers = this.mcpConnector;
     this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 4_000;
+    this.streamHeartbeatMs = options.streamHeartbeatMs ?? DEFAULT_STREAM_HEARTBEAT_MS;
     this.streamThinking = process.env["ACP_GLM_STREAM_THINKING"]?.toLowerCase() !== "false";
     this.reportCost = process.env["ACP_GLM_REPORT_COST"] === "true" || process.env["ACP_GLM_REPORT_COST"] === "1";
   }
@@ -1379,6 +1404,12 @@ export class GlmAcpAgent implements Agent {
       // echoed userMessageId, when the client sent one, confirms the prompt
       // was recorded.
       if (isRecoverableTransportError(err) && userMessage) {
+        const noReplyNote = err instanceof ModelStreamIdleTimeoutError
+          ? PROVIDER_SILENT_NO_REPLY
+          : CONNECTION_LOST_NO_REPLY;
+        const keepWorkNote = err instanceof ModelStreamIdleTimeoutError
+          ? PROVIDER_SILENT_KEEP_WORK
+          : CONNECTION_LOST_KEEP_WORK;
         // Compaction replaces the live user message with a new object before
         // the provider call. Roll the shortened transcript back when this
         // turn produced no assistant or tool output. The prompt stays.
@@ -1391,7 +1422,7 @@ export class GlmAcpAgent implements Agent {
           // fabricated reasoning block would be replayed as preserved thinking.
           // This note does not identify a retry. A later prompt with the same
           // text is another user turn.
-          session.messages.push({ role: "assistant", content: CONNECTION_LOST_NO_REPLY });
+          session.messages.push({ role: "assistant", content: noReplyNote });
         }
         session.updatedAt = new Date().toISOString();
         await this.persistSession(params.sessionId, session);
@@ -1400,7 +1431,7 @@ export class GlmAcpAgent implements Agent {
         if (abortController.signal.aborted || !ownsPrompt()) {
           return cancelledResponse();
         }
-        const notice = keptWork ? CONNECTION_LOST_KEEP_WORK : CONNECTION_LOST_NO_REPLY;
+        const notice = keptWork ? keepWorkNote : noReplyNote;
         await safeSessionUpdate(promptConnection, {
           sessionId: params.sessionId,
           update: {
@@ -2829,6 +2860,7 @@ export class GlmAcpAgent implements Agent {
 
     let totalUsage: Usage | undefined;
     let overflowRetryCount = 0;
+    let idleRetryCount = 0;
 
     const addUsage = (usage: Usage | undefined): void => {
       if (!usage) return;
@@ -2877,6 +2909,29 @@ export class GlmAcpAgent implements Agent {
       };
 
       let retryTurn = false;
+      // While the provider is silent the client gets a status line per
+      // interval, so a long think or a stalled connection never looks like a
+      // dead agent. Any chunk restarts the silence clock.
+      let lastStreamOutputAt = Date.now();
+      const heartbeatMs = this.streamHeartbeatMs;
+      const heartbeat = heartbeatMs > 0
+        ? setInterval(() => {
+            const silentMs = Date.now() - lastStreamOutputAt;
+            if (silentMs < heartbeatMs || signal.aborted || !ownsPrompt()) return;
+            void safeSessionUpdate(promptConnection, {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_thought_chunk",
+                content: {
+                  type: "text",
+                  text: `Still waiting for the model (${Math.round(silentMs / 1000)}s without output)…`,
+                },
+              },
+            });
+          }, heartbeatMs)
+        : undefined;
+      // A status line must never be what keeps the process alive.
+      heartbeat?.unref();
       try {
         // Stream the GLM response. The session's currently-selected model wins;
         // it's mutated by `unstable_setSessionModel` between turns.
@@ -2889,6 +2944,7 @@ export class GlmAcpAgent implements Agent {
             cancelledDuringStream = true;
             break;
           }
+          lastStreamOutputAt = Date.now();
 
           if (chunk.thinking) assistantReasoning += chunk.thinking;
           if (chunk.thinking && this.streamThinking && ownsPrompt()) {
@@ -2964,6 +3020,26 @@ export class GlmAcpAgent implements Agent {
           retryTurn = true;
         } else if (!cancelledDuringStream && isOverflow) {
           throw new Error("Context overflow persisted after emergency compaction", { cause: err });
+        } else if (
+          !cancelledDuringStream &&
+          err instanceof ModelStreamIdleTimeoutError &&
+          idleRetryCount < 1 &&
+          assistantText.length === 0
+        ) {
+          // The stream went silent before any reply text existed, so re-running
+          // the turn is invisible to the user apart from the wait. A reply that
+          // had already started is kept and ends the turn as a dropped
+          // connection instead, so the client never sees the same text twice.
+          idleRetryCount++;
+          retryTurn = true;
+          debug(`promptLoop: provider stream went silent before any reply; retrying turn=${turn} once`);
+          await safeSessionUpdate(promptConnection, {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: "The model stopped responding; retrying once…" },
+            },
+          });
         } else if (!cancelledDuringStream) {
           // Keep text the client has already seen, but never retain an
           // incomplete executable tool batch from an interrupted stream.
@@ -2972,6 +3048,8 @@ export class GlmAcpAgent implements Agent {
           }
           throw err;
         }
+      } finally {
+        if (heartbeat) clearInterval(heartbeat);
       }
 
       if (retryTurn) {

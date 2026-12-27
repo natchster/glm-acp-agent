@@ -610,10 +610,19 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
   // retires the shared pool. B's next attempt has to reach the provider on
   // the replacement; a dispatch on the closed pool becomes APIConnectionError
   // and the dropped session keeps that prompt.
+  //
+  // A drops mid-body, which is outside the SDK's retry loop, and only once
+  // its chunk has been streamed: the retirement lands milliseconds after
+  // B's backoff starts instead of racing three attempts and their backoff
+  // against B's retry (which lost on a slow Windows runner).
   const retryAfterMs = 4_000;
   let markBackoff = (): void => {};
   const backoffStarted = new Promise<void>((resolve) => {
     markBackoff = () => resolve();
+  });
+  let releaseDrop = (): void => {};
+  const dropReleased = new Promise<void>((resolve) => {
+    releaseDrop = () => resolve();
   });
   let retryAttempts = 0;
   let dropAttempts = 0;
@@ -629,7 +638,14 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
       const body = Buffer.concat(chunks).toString("utf8");
       if (body.includes("drop the link")) {
         dropAttempts += 1;
-        req.socket.destroy();
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.socket?.setNoDelay(true);
+        res.write(`data: ${JSON.stringify({
+          id: "chatcmpl-drop",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: { content: "dropping" }, finish_reason: null }],
+        })}\n\n`);
+        void dropReleased.then(() => res.destroy());
         return;
       }
       if (!body.includes("wait out the limit")) {
@@ -674,7 +690,12 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
   process.env["ACP_GLM_BASE_URL"] = `http://127.0.0.1:${address.port}/v1`;
   const cwd = mkdtempSync(join(tmpdir(), "glm-transport-retry-"));
   const store = new SessionStore(join(cwd, "sessions"));
-  const agent = new GlmAcpAgent({ sessionUpdate: async () => {} } as never, {
+  const agent = new GlmAcpAgent({
+    sessionUpdate: async (update: { update: { content?: { text?: string } } }) => {
+      // The chunk reached the agent, so the reset below is a mid-body drop.
+      if (update.update.content?.text?.includes("dropping")) releaseDrop();
+    },
+  } as never, {
     sessionStore: store,
     visionClient: null,
   });
@@ -709,7 +730,7 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
     });
     poolRebuilt = true;
     assert.equal(failed.stopReason, "cancelled");
-    assert.equal(dropAttempts, PROVIDER_MAX_RETRIES + 1);
+    assert.equal(dropAttempts, 1, "a mid-body drop is not retried by the SDK");
     assert.notEqual(poolOf(), previous);
     // The 429 response has already finished, so this pool is idle and closed
     // while B is still asleep. B's next attempt must not dispatch on it.
@@ -729,7 +750,13 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
     );
     const dropped = store.load(droppedId);
     assert.deepEqual(userContents(dropped?.messages), ["drop the link"]);
-    assert.equal(dropped?.messages.some((message) => message.content === KEPT_PROMPT_NOTE), true);
+    // The streamed chunk is partial work, so it is kept and no no-reply note
+    // is stored for it.
+    assert.equal(
+      dropped?.messages.some((message) => message.role === "assistant" && message.content === "dropping"),
+      true
+    );
+    assert.equal(dropped?.messages.some((message) => message.content === KEPT_PROMPT_NOTE), false);
   } finally {
     await retrying.catch(() => undefined);
     if (savedKey === undefined) delete process.env["Z_AI_API_KEY"];
@@ -1279,6 +1306,78 @@ test("an HTTP provider error still fails the prompt", async () => {
       agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] }),
       /upstream/
     );
+  } finally {
+    await agent.closeSession({ sessionId });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a silent model stream emits a waiting status line per heartbeat interval without touching the transcript", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "glm-heartbeat-"));
+  const store = new SessionStore(join(cwd, "sessions"));
+  const thoughts: string[] = [];
+  const texts: string[] = [];
+  const agent = new GlmAcpAgent({
+    sessionUpdate: async (update: { update: { sessionUpdate: string; content?: { text?: string } } }) => {
+      if (update.update.sessionUpdate === "agent_thought_chunk") thoughts.push(update.update.content?.text ?? "");
+      if (update.update.sessionUpdate === "agent_message_chunk") texts.push(update.update.content?.text ?? "");
+    },
+  } as never, {
+    sessionStore: store,
+    visionClient: null,
+    streamHeartbeatMs: 20,
+    glm: {
+      async *streamChat(): AsyncGenerator<GlmStreamChunk> {
+        yield { text: "first" };
+        // Several heartbeat intervals of silence; far below any idle deadline.
+        await new Promise((resolve) => setTimeout(resolve, 70));
+        yield { text: "second" };
+        yield { done: true, stopReason: "stop" };
+      },
+    },
+  });
+  const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+  try {
+    const result = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    assert.equal(result.stopReason, "end_turn");
+    assert.deepEqual(texts, ["first", "second"]);
+    assert.ok(thoughts.length >= 2, thoughts.join("\n"));
+    assert.ok(
+      thoughts.every((text) => /^Still waiting for the model \(\d+s without output\)…$/.test(text)),
+      thoughts.join("\n"),
+    );
+    // The status is live-only: nothing of it reaches the stored history.
+    assert.equal(JSON.stringify(store.load(sessionId)?.messages).includes("Still waiting"), false);
+  } finally {
+    await agent.closeSession({ sessionId });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the stream heartbeat is disabled with streamHeartbeatMs: 0", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "glm-heartbeat-off-"));
+  const thoughts: string[] = [];
+  const agent = new GlmAcpAgent({
+    sessionUpdate: async (update: { update: { sessionUpdate: string } }) => {
+      if (update.update.sessionUpdate === "agent_thought_chunk") thoughts.push("thought");
+    },
+  } as never, {
+    sessionStore: null,
+    visionClient: null,
+    streamHeartbeatMs: 0,
+    glm: {
+      async *streamChat(): AsyncGenerator<GlmStreamChunk> {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        yield { text: "late" };
+        yield { done: true, stopReason: "stop" };
+      },
+    },
+  });
+  const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+  try {
+    const result = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    assert.equal(result.stopReason, "end_turn");
+    assert.deepEqual(thoughts, []);
   } finally {
     await agent.closeSession({ sessionId });
     rmSync(cwd, { recursive: true, force: true });

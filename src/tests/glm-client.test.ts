@@ -18,6 +18,7 @@ import {
   buildThinkingParams,
   isVisionNativeModel,
   isRecoverableTransportError,
+  type GlmStreamChunk,
 } from "../llm/glm-client.js";
 
 test("constructor uses the coding endpoint by default", () => {
@@ -766,6 +767,8 @@ test("isRecoverableTransportError accepts connection drops and rejects HTTP stat
   Object.assign(withStatus, { status: 502 });
   assert.equal(isRecoverableTransportError(withStatus), false);
   assert.equal(isRecoverableTransportError(Object.assign(new Error("reset"), { code: "ECONNRESET" })), true);
+  // A stream that went silent is a transport drop for the caller.
+  assert.equal(isRecoverableTransportError(new ModelStreamIdleTimeoutError("No provider stream data for 1ms")), true);
   assert.equal(isRecoverableTransportError(Object.assign(new Error("upstream"), { status: 502 })), false);
   assert.equal(isRecoverableTransportError(new Error("fixture interrupted")), false);
 });
@@ -814,7 +817,10 @@ async function listenLocal(onRequest: (req: import("node:http").IncomingMessage,
   if (address === null || typeof address === "string") throw new Error("test server has no port");
   return {
     baseURL: `http://127.0.0.1:${address.port}/v1`,
+    // A stalled provider never ends its response, so its sockets must be
+    // torn down before close() can complete.
     close: () => new Promise((resolve, reject) => {
+      server.closeAllConnections();
       server.close((err) => err ? reject(err) : resolve());
     }),
   };
@@ -897,6 +903,135 @@ test("streamChat closes the connection pool when the body fails with a socket re
   } finally {
     await internals.dispatcher.destroy().catch(() => undefined);
     restore();
+  }
+});
+
+test("streamChat retires the connection pool when the stream hits the idle watchdog", async () => {
+  // A stream that went silent is a dead wire for the caller, same as a reset:
+  // the pool it ran on must not serve the next request.
+  let attempts = 0;
+  const server = await listenLocal((_req, res) => {
+    attempts += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }] })}\n\n`);
+  });
+  const restore = withSavedEnv({ Z_AI_API_KEY: "test-key", ACP_GLM_BASE_URL: server.baseURL });
+  const client = new GlmClient();
+  const internals = clientInternals(client);
+  const previous = internals.dispatcher;
+  try {
+    await assert.rejects(async () => {
+      for await (const chunk of client.streamChat([], undefined, { model: "glm-5.3", idleTimeoutMs: 40 })) void chunk;
+    }, ModelStreamIdleTimeoutError);
+    assert.notEqual(internals.dispatcher, previous);
+    assert.equal(previous.closed, true);
+    assert.equal(attempts, 1, "an idle stream is not a retryable open");
+    // The replacement pool serves the next request against the same endpoint.
+    const again: string[] = [];
+    await assert.rejects(async () => {
+      for await (const chunk of client.streamChat([], undefined, { model: "glm-5.3", idleTimeoutMs: 40 })) {
+        if (chunk.text) again.push(chunk.text);
+      }
+    }, ModelStreamIdleTimeoutError);
+    assert.deepEqual(again, ["partial"]);
+    assert.equal(attempts, 2);
+  } finally {
+    await internals.dispatcher.destroy().catch(() => undefined);
+    restore();
+    await server.close();
+  }
+});
+
+test("a stream that goes silent after its terminal frame completes instead of failing", async () => {
+  // Everything arrived except the trailing usage frame and the close: the
+  // reply is complete, so the turn finishes with the finish_reason at hand.
+  const server = await listenLocal((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ model: "glm-5.3", choices: [{ index: 0, delta: { content: "done thinking" }, finish_reason: "stop" }] })}\n\n`);
+    res.flushHeaders();
+  });
+  const restore = withSavedEnv({ Z_AI_API_KEY: "test-key", ACP_GLM_BASE_URL: server.baseURL });
+  const client = new GlmClient();
+  try {
+    const chunks: GlmStreamChunk[] = [];
+    for await (const chunk of client.streamChat([], undefined, { model: "glm-5.3", idleTimeoutMs: 40 })) {
+      chunks.push(chunk);
+    }
+    assert.deepEqual(chunks, [{ text: "done thinking" }, { done: true, stopReason: "stop", model: "glm-5.3" }]);
+  } finally {
+    await clientInternals(client).dispatcher.destroy().catch(() => undefined);
+    restore();
+    await server.close();
+  }
+});
+
+test("keep-alives after the terminal frame do not hold the finished reply open", { timeout: 10_000 }, async () => {
+  // A proxy that keeps pinging past finish_reason but never sends usage or
+  // closes must not extend the deadline: the trailing read gets one bounded
+  // window (here the stream's own 200ms) and then the turn is completed.
+  const server = await listenLocal((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "complete" }, finish_reason: "stop" }] })}\n\n`);
+    res.flushHeaders();
+    const ping = setInterval(() => {
+      if (!res.destroyed) res.write(": keep-alive\n\n");
+    }, 20);
+    res.on("close", () => clearInterval(ping));
+    res.on("error", () => undefined);
+  });
+  const restore = withSavedEnv({ Z_AI_API_KEY: "test-key", ACP_GLM_BASE_URL: server.baseURL });
+  const client = new GlmClient();
+  try {
+    const startedAt = Date.now();
+    const chunks: GlmStreamChunk[] = [];
+    for await (const chunk of client.streamChat([], undefined, { model: "glm-5.3", idleTimeoutMs: 200 })) {
+      chunks.push(chunk);
+    }
+    const elapsed = Date.now() - startedAt;
+    assert.equal(chunks.find((chunk) => chunk.text)?.text, "complete");
+    assert.equal(chunks.at(-1)?.stopReason, "stop");
+    // Many pings fit inside the window; without the freeze the stream would
+    // never end and this would hit the test timeout instead.
+    assert.ok(elapsed < 3_000, `trailing wait took ${elapsed}ms`);
+  } finally {
+    await clientInternals(client).dispatcher.destroy().catch(() => undefined);
+    restore();
+    await server.close();
+  }
+});
+
+test("SSE keep-alive comments count as stream activity and keep the idle watchdog from firing", async () => {
+  // The OpenAI SDK drops `:` comment lines before they become chunks. With
+  // chunk-level liveness a provider that pings while thinking looks idle; the
+  // watchdog must instead re-arm on every wire byte.
+  const server = await listenLocal((req, res) => {
+    req.resume();
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    let pings = 0;
+    const timer = setInterval(() => {
+      pings += 1;
+      res.write(": keep-alive\n\n");
+      if (pings < 6) return;
+      clearInterval(timer);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "slow but alive" }, finish_reason: "stop" }] })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    }, 20);
+  });
+  const restore = withSavedEnv({ Z_AI_API_KEY: "test-key", ACP_GLM_BASE_URL: server.baseURL });
+  const client = new GlmClient();
+  try {
+    // Six 20ms pings span ~120ms, three times the 40ms silence window.
+    const chunks: GlmStreamChunk[] = [];
+    for await (const chunk of client.streamChat([], undefined, { model: "glm-5.3", idleTimeoutMs: 40 })) {
+      chunks.push(chunk);
+    }
+    assert.equal(chunks.find(chunk => chunk.text)?.text, "slow but alive");
+    assert.equal(chunks.at(-1)?.stopReason, "stop");
+  } finally {
+    await clientInternals(client).dispatcher.destroy().catch(() => undefined);
+    restore();
+    await server.close();
   }
 });
 
