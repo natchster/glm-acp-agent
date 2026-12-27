@@ -610,10 +610,19 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
   // retires the shared pool. B's next attempt has to reach the provider on
   // the replacement; a dispatch on the closed pool becomes APIConnectionError
   // and the dropped session keeps that prompt.
+  //
+  // A drops mid-body, which is outside the SDK's retry loop, and only once
+  // its chunk has been streamed: the retirement lands milliseconds after
+  // B's backoff starts instead of racing three attempts and their backoff
+  // against B's retry (which lost on a slow Windows runner).
   const retryAfterMs = 4_000;
   let markBackoff = (): void => {};
   const backoffStarted = new Promise<void>((resolve) => {
     markBackoff = () => resolve();
+  });
+  let releaseDrop = (): void => {};
+  const dropReleased = new Promise<void>((resolve) => {
+    releaseDrop = () => resolve();
   });
   let retryAttempts = 0;
   let dropAttempts = 0;
@@ -629,7 +638,14 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
       const body = Buffer.concat(chunks).toString("utf8");
       if (body.includes("drop the link")) {
         dropAttempts += 1;
-        req.socket.destroy();
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.socket?.setNoDelay(true);
+        res.write(`data: ${JSON.stringify({
+          id: "chatcmpl-drop",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: { content: "dropping" }, finish_reason: null }],
+        })}\n\n`);
+        void dropReleased.then(() => res.destroy());
         return;
       }
       if (!body.includes("wait out the limit")) {
@@ -674,7 +690,12 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
   process.env["ACP_GLM_BASE_URL"] = `http://127.0.0.1:${address.port}/v1`;
   const cwd = mkdtempSync(join(tmpdir(), "glm-transport-retry-"));
   const store = new SessionStore(join(cwd, "sessions"));
-  const agent = new GlmAcpAgent({ sessionUpdate: async () => {} } as never, {
+  const agent = new GlmAcpAgent({
+    sessionUpdate: async (update: { update: { content?: { text?: string } } }) => {
+      // The chunk reached the agent, so the reset below is a mid-body drop.
+      if (update.update.content?.text?.includes("dropping")) releaseDrop();
+    },
+  } as never, {
     sessionStore: store,
     visionClient: null,
   });
@@ -709,7 +730,7 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
     });
     poolRebuilt = true;
     assert.equal(failed.stopReason, "cancelled");
-    assert.equal(dropAttempts, PROVIDER_MAX_RETRIES + 1);
+    assert.equal(dropAttempts, 1, "a mid-body drop is not retried by the SDK");
     assert.notEqual(poolOf(), previous);
     // The 429 response has already finished, so this pool is idle and closed
     // while B is still asleep. B's next attempt must not dispatch on it.
@@ -729,7 +750,13 @@ test("a session waiting to retry uses the replacement pool", { timeout: 20_000 }
     );
     const dropped = store.load(droppedId);
     assert.deepEqual(userContents(dropped?.messages), ["drop the link"]);
-    assert.equal(dropped?.messages.some((message) => message.content === KEPT_PROMPT_NOTE), true);
+    // The streamed chunk is partial work, so it is kept and no no-reply note
+    // is stored for it.
+    assert.equal(
+      dropped?.messages.some((message) => message.role === "assistant" && message.content === "dropping"),
+      true
+    );
+    assert.equal(dropped?.messages.some((message) => message.content === KEPT_PROMPT_NOTE), false);
   } finally {
     await retrying.catch(() => undefined);
     if (savedKey === undefined) delete process.env["Z_AI_API_KEY"];
