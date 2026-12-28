@@ -381,7 +381,7 @@ glm-acp-agent
 Clone the repository if you want to hack on the agent or pin a specific commit:
 
 ```bash
-git clone https://github.com/stefandevo/glm-acp-agent.git
+git clone https://github.com/natchster/glm-acp-agent.git
 cd glm-acp-agent
 npm install
 npm run build
