@@ -104,6 +104,7 @@ import {
 import { GoalJudgeUnavailableError, evaluateGoal } from "./goal-evaluator.js";
 import { isDeclinedAskResult } from "../tools/ask-question.js";
 import { StdioVisionMcpClient, type VisionMcpClient } from "../tools/vision-mcp-client.js";
+import { codingPlanRegionCapability, resolveVision } from "../llm/coding-plan-region.js";
 import { resolveApiKey } from "../llm/credentials.js";
 import { QuotaClient, formatQuotaUsage } from "../llm/quota-client.js";
 import { debug, error, isDebugEnabled } from "../llm/logger.js";
@@ -610,7 +611,9 @@ export class GlmAcpAgent implements Agent {
     if (!this._visionClient) {
       const apiKey = resolveApiKey();
       if (!apiKey) return null;
-      this._visionClient = new StdioVisionMcpClient({ apiKey });
+      const vision = resolveVision();
+      if (!vision.enabled || !vision.mode) return null;
+      this._visionClient = new StdioVisionMcpClient({ apiKey, mode: vision.mode });
     }
     return this._visionClient;
   }
@@ -667,6 +670,7 @@ export class GlmAcpAgent implements Agent {
       agentCapabilities: {
         _meta: {
           "glm-acp-agent/usage": { version: 1, method: "_glm/usage" },
+          "glm-acp-agent/coding-plan-region": codingPlanRegionCapability(),
         },
         loadSession: true,
         mcpCapabilities: {
@@ -3338,7 +3342,7 @@ export class GlmAcpAgent implements Agent {
 
   private availableToolDefinitions(mcpTools: SessionMcpTools | null = null): ToolDefinition[] {
     const names = ["read_file", "write_file", "edit_file", "todowrite", "list_files", "run_command", "web_search", "web_reader", "ask_user_question"];
-    if (this.visionClientExplicit ? this._visionClient !== null : true) {
+    if (this.visionClientExplicit ? this._visionClient !== null : resolveVision().enabled) {
       names.push("image_analysis");
     }
     const allowed = new Set(names);
