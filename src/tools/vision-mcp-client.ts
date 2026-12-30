@@ -25,6 +25,11 @@ export interface StdioVisionMcpClientOptions {
   apiKey: string;
   /** Override the package spec for tests/pinning. Defaults to `@z_ai/mcp-server@latest`. */
   packageSpec?: string;
+  /**
+   * Vision server mode passed as Z_AI_MODE. Defaults to "ZAI" (global);
+   * a bound China region must pass "ZHIPU" or image calls leave the region.
+   */
+  visionMode?: "ZAI" | "ZHIPU";
   /** Maximum time for Vision MCP initialization and tool discovery. */
   initializationTimeoutMs?: number;
   /** Maximum time for an individual Vision MCP request. */
@@ -184,7 +189,7 @@ export class StdioVisionMcpClient implements VisionMcpClient {
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawnFn(command, args, {
-        env: { ...process.env, Z_AI_API_KEY: this.opts.apiKey, Z_AI_MODE: "ZAI" },
+        env: { ...process.env, Z_AI_API_KEY: this.opts.apiKey, Z_AI_MODE: this.opts.visionMode ?? "ZAI" },
         windowsHide: true,
       });
     } catch (err) {
