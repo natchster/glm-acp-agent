@@ -218,3 +218,31 @@ test("runSetup stores a team seat from piped input, or none when left blank", as
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("test mode skips stored team settings instead of sending them to a mock", () => {
+  withTmp((dir) => {
+    const oldConfig = process.env["XDG_CONFIG_HOME"];
+    const oldTestMode = process.env["ACP_GLM_TEST_MODE"];
+    const oldTestKey = process.env["ACP_GLM_TEST_API_KEY"];
+    try {
+      process.env["XDG_CONFIG_HOME"] = dir;
+      writeCredentials("stored-key", credentialsPath(), {
+        organizationId: "org-1",
+        projectId: "proj-1",
+      });
+      process.env["ACP_GLM_TEST_MODE"] = "1";
+      process.env["ACP_GLM_TEST_API_KEY"] = "test-key";
+      // The stored organization/project ids must not ride along to the mock.
+      assert.deepEqual(resolveTeamSeat(), {});
+      delete process.env["ACP_GLM_TEST_MODE"];
+      assert.deepEqual(resolveTeamSeat(), { organizationId: "org-1", projectId: "proj-1" });
+    } finally {
+      if (oldConfig === undefined) delete process.env["XDG_CONFIG_HOME"];
+      else process.env["XDG_CONFIG_HOME"] = oldConfig;
+      if (oldTestMode === undefined) delete process.env["ACP_GLM_TEST_MODE"];
+      else process.env["ACP_GLM_TEST_MODE"] = oldTestMode;
+      if (oldTestKey === undefined) delete process.env["ACP_GLM_TEST_API_KEY"];
+      else process.env["ACP_GLM_TEST_API_KEY"] = oldTestKey;
+    }
+  });
+});
