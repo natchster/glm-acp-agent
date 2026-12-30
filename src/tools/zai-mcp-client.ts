@@ -243,7 +243,6 @@ export class ZaiMcpClient {
   ): Promise<void> {
     await fetchMcpHttp(endpoint, {
       method: "POST",
-      redirect: "error",
       headers: buildHeaders(apiKey, mcpMethod, sessionId),
       body: JSON.stringify(body),
       ...(redirect ? { redirect } : {}),
@@ -271,7 +270,6 @@ export class ZaiMcpClient {
   ): Promise<{ body: McpHttpJsonRpcResponse; sessionId?: string }> {
     return fetchMcpHttp(endpoint, {
       method: "POST",
-      redirect: "error",
       headers: buildHeaders(apiKey, mcpMethod, sessionId, mcpName),
       body: JSON.stringify(body),
       ...(redirect ? { redirect } : {}),
