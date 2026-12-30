@@ -105,6 +105,7 @@ import { GoalJudgeUnavailableError, evaluateGoal } from "./goal-evaluator.js";
 import { isDeclinedAskResult } from "../tools/ask-question.js";
 import { StdioVisionMcpClient, type VisionMcpClient } from "../tools/vision-mcp-client.js";
 import { resolveApiKey } from "../llm/credentials.js";
+import { codingPlanVisionMode } from "../llm/coding-plan-region.js";
 import { QuotaClient, formatQuotaUsage } from "../llm/quota-client.js";
 import { debug, error, isDebugEnabled } from "../llm/logger.js";
 import { validateStreamCompletion } from "../llm/stream-state.js";
@@ -610,7 +611,12 @@ export class GlmAcpAgent implements Agent {
     if (!this._visionClient) {
       const apiKey = resolveApiKey();
       if (!apiKey) return null;
-      this._visionClient = new StdioVisionMcpClient({ apiKey });
+      // A bound China region uses the ZHIPU vision mode; the global default
+      // stays ZAI. Unset region keeps the pre-region behavior unchanged.
+      this._visionClient = new StdioVisionMcpClient({
+        apiKey,
+        visionMode: codingPlanVisionMode(),
+      });
     }
     return this._visionClient;
   }
