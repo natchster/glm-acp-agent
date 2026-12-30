@@ -17,6 +17,10 @@
  * other, and no fallback onto a metered endpoint.
  */
 
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
 export type CodingPlanRegionId = "cn" | "global";
 
 export interface CodingPlanProfile {
@@ -45,6 +49,7 @@ export const CODING_PLAN_PROFILES = {
 } as const satisfies Record<CodingPlanRegionId, CodingPlanProfile>;
 
 const PAY_AS_YOU_GO = /^\/api\/paas\/v4(?:\/|$)/;
+const INSTANCE_ID = /^[A-Za-z0-9._-]{1,64}$/;
 export const CODING_PLAN_REGION_CAPABILITY = "glm-coding-plan-region-v1";
 
 export class CodingPlanConfigError extends Error {
@@ -101,6 +106,69 @@ export function codingPlanProfile(region: CodingPlanRegionId): CodingPlanProfile
   return CODING_PLAN_PROFILES[region];
 }
 
+function configHome(env: NodeJS.ProcessEnv): string {
+  const xdg = trimEnvValue(env["XDG_CONFIG_HOME"]);
+  return xdg && xdg.length > 0 ? xdg : join(homedir(), ".config");
+}
+
+export function codingPlanInstanceId(env?: NodeJS.ProcessEnv): string | undefined {
+  const raw = trimEnvValue(envOf(env)["ACP_GLM_INSTANCE_ID"]);
+  if (!raw) return undefined;
+  // "." and ".." pass the charset check but collapse out of the instance
+  // directory in join(), pointing credentials and sessions at the default
+  // instance's files. Reject them before any path is built.
+  if (raw === "." || raw === ".." || !INSTANCE_ID.test(raw)) {
+    throw new CodingPlanConfigError(
+      "ACP_GLM_INSTANCE_ID must be 1-64 letters, numbers, dots, underscores, or hyphens, and must not be . or ..",
+    );
+  }
+  return raw;
+}
+
+export function instanceRegionPath(env?: NodeJS.ProcessEnv): string | undefined {
+  const source = envOf(env);
+  const instance = codingPlanInstanceId(source);
+  return instance
+    ? join(configHome(source), "glm-acp-agent", "instances", instance, "region")
+    : undefined;
+}
+
+/**
+ * An instance directory is bound to one region on first use. A later
+ * ACP_GLM_REGION, including one inherited from a parent process, cannot
+ * retarget that key. No-op without ACP_GLM_INSTANCE_ID.
+ */
+export function enforceInstanceRegionBinding(
+  env?: NodeJS.ProcessEnv,
+): CodingPlanRegionId | undefined {
+  const source = envOf(env);
+  const region = resolveCodingPlanRegion(source);
+  if (!region) return region;
+  const path = instanceRegionPath(source);
+  if (!path) return region;
+  mkdirSync(dirname(path), { recursive: true });
+  let stored: string | undefined;
+  try {
+    stored = readFileSync(path, "utf8").trim();
+  } catch {
+    stored = undefined;
+  }
+  if (!stored) {
+    try {
+      writeFileSync(path, `${region}\n`, { flag: "wx" });
+      return region;
+    } catch {
+      stored = readFileSync(path, "utf8").trim();
+    }
+  }
+  if (stored !== region) {
+    throw new CodingPlanConfigError(
+      `Instance ${codingPlanInstanceId(source)} is bound to ${stored}. ACP_GLM_REGION=${region} is refused, including a value inherited from a parent process.`,
+    );
+  }
+  return region;
+}
+
 function parseUrl(value: string, label: string): URL {
   const probe = value.toLowerCase();
   if (/[\s\\@]/.test(value) || probe.includes("%00") || probe.includes("%0a") || probe.includes("%0d")) {
@@ -152,7 +220,7 @@ function assertNotPayAsYouGo(url: URL, label: string): void {
  */
 export function resolveModelEndpoint(env?: NodeJS.ProcessEnv): ResolvedModelEndpoint {
   const source = envOf(env);
-  const region = resolveCodingPlanRegion(source);
+  const region = enforceInstanceRegionBinding(source);
   const override = trimEnvValue(source["ACP_GLM_BASE_URL"]);
   if (!region) {
     return {
@@ -290,4 +358,13 @@ export function codingPlanRegionCapability(): {
     regions: ["cn", "global"],
     legacyMode: true,
   };
+}
+
+/**
+ * Vision MCP mode for the selected region: the China Coding Plan page uses
+ * Z_AI_MODE=ZHIPU while the global page uses ZAI. Returns undefined outside a
+ * bound cn region so callers keep their pre-region default.
+ */
+export function codingPlanVisionMode(env?: NodeJS.ProcessEnv): "ZHIPU" | undefined {
+  return resolveCodingPlanRegion(envOf(env)) === "cn" ? "ZHIPU" : undefined;
 }

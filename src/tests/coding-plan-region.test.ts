@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   CODING_PLAN_PROFILES,
   CodingPlanConfigError,
+  codingPlanInstanceId,
   codingPlanRegionCapability,
+  codingPlanVisionMode,
+  enforceInstanceRegionBinding,
   resolveCodingPlanRegion,
   resolveModelEndpoint,
   resolveModelBaseUrl,
@@ -11,6 +17,8 @@ import {
   resolveWebReaderTool,
   resolveWebSearchTool,
 } from "../llm/coding-plan-region.js";
+import { credentialsPath } from "../llm/credentials.js";
+import { resolveSessionDir } from "../protocol/session-store.js";
 import { QuotaClient } from "../llm/quota-client.js";
 import { ZAI_WEB_READER_MCP_ENDPOINT, ZAI_WEB_SEARCH_MCP_ENDPOINT, ZaiMcpClient } from "../tools/zai-mcp-client.js";
 
@@ -259,4 +267,77 @@ test("the environment is restored after each helper scope", () => {
     assert.equal(process.env[probe], "cn");
   });
   assert.equal(process.env[probe], before);
+});
+test("instance id validates and isolates credentials and sessions", () => {
+  withEnv({ ACP_GLM_INSTANCE_ID: "pilot-1", XDG_CONFIG_HOME: undefined, XDG_STATE_HOME: undefined }, () => {
+    assert.equal(codingPlanInstanceId(), "pilot-1");
+    assert.match(credentialsPath().replace(/\\/g, "/"), /instances\/pilot-1\/credentials\.json$/);
+    assert.match(resolveSessionDir().replace(/\\/g, "/"), /instances\/pilot-1\/sessions$/);
+  });
+  withEnv({ ACP_GLM_INSTANCE_ID: undefined }, () => {
+    assert.equal(codingPlanInstanceId(), undefined);
+    assert.doesNotMatch(credentialsPath().replace(/\\/g, "/"), /instances\//);
+  });
+  withEnv({ ACP_GLM_INSTANCE_ID: "bad id!" }, () => {
+    assert.throws(() => codingPlanInstanceId(), CodingPlanConfigError);
+  });
+  // "." and ".." pass the charset check but resolve to the default files.
+  withEnv({ ACP_GLM_INSTANCE_ID: "." }, () => {
+    assert.throws(() => codingPlanInstanceId(), CodingPlanConfigError);
+    assert.throws(() => credentialsPath(), CodingPlanConfigError);
+    assert.throws(() => resolveSessionDir(), CodingPlanConfigError);
+  });
+  withEnv({ ACP_GLM_INSTANCE_ID: ".." }, () => {
+    assert.throws(() => codingPlanInstanceId(), CodingPlanConfigError);
+    assert.throws(() => credentialsPath(), CodingPlanConfigError);
+    assert.throws(() => resolveSessionDir(), CodingPlanConfigError);
+  });
+});
+
+test("an explicit session dir is namespaced per instance beneath the override", () => {
+  // Component matching is not enough: `/a/b/sessions` would pass for both
+  // `a` and `b`, and `..` can dissolve a matched component. Deriving a child
+  // directory keeps every instance's sessions disjoint no matter the override.
+  withEnv({ ACP_GLM_INSTANCE_ID: "pilot-1", ACP_GLM_SESSION_DIR: "F:\\tmp\\sessions" }, () => {
+    assert.equal(resolveSessionDir().replace(/\\/g, "/"), "F:/tmp/sessions/instances/pilot-1");
+  });
+  withEnv({ ACP_GLM_INSTANCE_ID: "pilot-2", ACP_GLM_SESSION_DIR: "F:\\tmp\\pilot-1\\sessions" }, () => {
+    assert.equal(resolveSessionDir().replace(/\\/g, "/"), "F:/tmp/pilot-1/sessions/instances/pilot-2");
+  });
+  withEnv({ ACP_GLM_INSTANCE_ID: undefined, ACP_GLM_SESSION_DIR: "F:\\tmp\\sessions" }, () => {
+    assert.equal(resolveSessionDir(), "F:\\tmp\\sessions");
+  });
+});
+
+test("an instance directory is bound to one region on first use", () => {
+  const home = mkdtempSync(join(tmpdir(), "glm-instance-"));
+  const env = {
+    ACP_GLM_INSTANCE_ID: "bind-test",
+    XDG_CONFIG_HOME: home,
+    ACP_GLM_REGION: undefined as string | undefined,
+  };
+  withEnv({ ...env, ACP_GLM_REGION: "cn" }, () => {
+    assert.equal(enforceInstanceRegionBinding(), "cn");
+    assert.equal(resolveModelEndpoint().region, "cn");
+  });
+  // A parent process cannot retarget a bound instance, even implicitly.
+  withEnv({ ...env, ACP_GLM_REGION: undefined }, () => {
+    // Unset region means legacy mode: the binding is not consulted and nothing throws.
+    assert.equal(resolveModelEndpoint().region, undefined);
+  });
+  withEnv({ ...env, ACP_GLM_REGION: "global" }, () => {
+    assert.throws(() => enforceInstanceRegionBinding(), /is bound to cn/);
+  });
+});
+
+test("a bound cn region selects the ZHIPU vision mode; otherwise the default stays", () => {
+  withEnv({ ACP_GLM_REGION: "cn" }, () => {
+    assert.equal(codingPlanVisionMode(), "ZHIPU");
+  });
+  withEnv({ ACP_GLM_REGION: "global" }, () => {
+    assert.equal(codingPlanVisionMode(), undefined);
+  });
+  withEnv({ ACP_GLM_REGION: undefined }, () => {
+    assert.equal(codingPlanVisionMode(), undefined);
+  });
 });

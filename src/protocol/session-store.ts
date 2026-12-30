@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { codingPlanInstanceId, trimEnvValue } from "../llm/coding-plan-region.js";
 import type { GlmMessage, ThoughtLevel } from "../llm/glm-client.js";
 import { isGoalState, type GoalState } from "./goal.js";
 import type { TodoItem } from "../tools/executor.js";
@@ -290,12 +291,20 @@ function parsePersistedSession(value: unknown, expectedSessionId: string): Persi
 }
 
 /** Resolve the directory we write session files to, honouring overrides. */
-function defaultSessionDir(): string {
-  const explicit = process.env["ACP_GLM_SESSION_DIR"];
-  if (explicit && explicit.length > 0) return explicit;
+export function resolveSessionDir(): string {
+  const explicit = trimEnvValue(process.env["ACP_GLM_SESSION_DIR"]);
+  const instance = codingPlanInstanceId();
+  if (explicit && explicit.length > 0) {
+    // Namespacing beneath the override (not matching a path component) is what
+    // keeps instances apart: component equality lets `/a/b/sessions` pass for
+    // both `a` and `b`, and `..` can dissolve a matched component entirely.
+    return instance ? join(explicit, "instances", instance) : explicit;
+  }
   const xdg = process.env["XDG_STATE_HOME"];
   const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".local", "state");
-  return join(base, "glm-acp-agent", "sessions");
+  return instance
+    ? join(base, "glm-acp-agent", "instances", instance, "sessions")
+    : join(base, "glm-acp-agent", "sessions");
 }
 
 /** Run `mapper` over `items` with at most `limit` in flight, preserving order. */
@@ -325,7 +334,7 @@ export class SessionStore {
   private failedSaves = new Map<string, unknown>();
   private flushPromise: Promise<void> | null = null;
 
-  constructor(dir: string = defaultSessionDir()) {
+  constructor(dir: string = resolveSessionDir()) {
     this.dir = dir;
   }
 
