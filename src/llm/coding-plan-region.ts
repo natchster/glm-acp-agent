@@ -66,6 +66,12 @@ export interface WebToolResolution {
   readonly enabled: boolean;
   readonly endpoint?: string;
   readonly reason?: string;
+  /**
+   * Set only while a region is bound: the MCP client must refuse redirects
+   * instead of following them, so search/reader traffic cannot leave the
+   * selected region after the endpoint check. Legacy mode stays undefined.
+   */
+  readonly redirectPolicy?: "error";
 }
 
 function envOf(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
@@ -244,18 +250,26 @@ function resolveWebTool(
         `${overrideName} must be a loopback URL while ACP_GLM_BASE_URL is a local mock.`,
       );
     }
-    return { enabled: true, endpoint: withoutSlash(url.href) };
+    return { enabled: true, endpoint: withoutSlash(url.href), redirectPolicy: "error" };
   }
-  if (!override) return { enabled: true, endpoint: official };
+  if (!override) return { enabled: true, endpoint: official, redirectPolicy: "error" };
   const url = parseUrl(override, overrideName);
   assertNotPayAsYouGo(url, overrideName);
-  if (isLoopbackUrl(url)) return { enabled: true, endpoint: withoutSlash(url.href) };
+  if (isLoopbackUrl(url)) {
+    // The model endpoint above is a production host, so the resolved key is a
+    // production key. A local override here would receive it; loopback web
+    // tools are only allowed through the model-loopback branch, which already
+    // enforces ACP_GLM_TEST_MODE=1 and keeps the production key unused.
+    throw new CodingPlanConfigError(
+      `${overrideName} loopback is only allowed while ACP_GLM_BASE_URL is a local mock with ACP_GLM_TEST_MODE=1. A production key is not sent to a local server.`,
+    );
+  }
   if (withoutSlash(url.href) !== withoutSlash(official)) {
     throw new CodingPlanConfigError(
       `${overrideName} must be the verified ${model.region} Coding Plan MCP endpoint. Cross-region tools are refused.`,
     );
   }
-  return { enabled: true, endpoint: official };
+  return { enabled: true, endpoint: official, redirectPolicy: "error" };
 }
 
 export function resolveWebSearchTool(env?: NodeJS.ProcessEnv): WebToolResolution {

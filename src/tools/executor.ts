@@ -1389,6 +1389,7 @@ export class ToolExecutor {
         arguments: toolArgs,
         apiKey,
         signal: this.signal,
+        redirectPolicy: webSearch.redirectPolicy,
       });
 
       const { output, resultCount } = formatSearchOutput(mcpResult);
@@ -1481,6 +1482,7 @@ export class ToolExecutor {
         arguments: { url, return_format: returnFormat },
         apiKey,
         signal: this.signal,
+        redirectPolicy: webReader.redirectPolicy,
       });
 
       const { output, title, resultUrl } = formatReaderOutput(mcpResult);

@@ -12,7 +12,7 @@ import {
   resolveWebSearchTool,
 } from "../llm/coding-plan-region.js";
 import { QuotaClient } from "../llm/quota-client.js";
-import { ZAI_WEB_READER_MCP_ENDPOINT, ZAI_WEB_SEARCH_MCP_ENDPOINT } from "../tools/zai-mcp-client.js";
+import { ZAI_WEB_READER_MCP_ENDPOINT, ZAI_WEB_SEARCH_MCP_ENDPOINT, ZaiMcpClient } from "../tools/zai-mcp-client.js";
 
 const CN = CODING_PLAN_PROFILES.cn.modelBaseUrl;
 const GLOBAL = CODING_PLAN_PROFILES.global.modelBaseUrl;
@@ -27,7 +27,9 @@ function withEnv(values: Record<string, string | undefined>, run: () => void): v
     }
     run();
   } finally {
-    for (const [key, value] of Object.entries(values)) {
+    // Restore what the caller had before this helper ran; restoring `values`
+    // would leak the test's settings into later tests.
+    for (const [key, value] of saved) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
@@ -48,7 +50,9 @@ async function withEnvAsync(
     }
     await run();
   } finally {
-    for (const [key, value] of Object.entries(values)) {
+    // Restore what the caller had before this helper ran; restoring `values`
+    // would leak the test's settings into later tests.
+    for (const [key, value] of saved) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
@@ -176,4 +180,83 @@ test("capability prints regions and reports legacy mode", () => {
   assert.equal(capability.id, "glm-coding-plan-region-v1");
   assert.deepEqual(capability.regions, ["cn", "global"]);
   assert.equal(capability.legacyMode, true);
+});
+
+test("loopback MCP overrides are refused while the model endpoint is production", () => {
+  withEnv(
+    { ACP_GLM_REGION: "cn", ACP_GLM_WEB_SEARCH_MCP_ENDPOINT: "http://127.0.0.1:8080/mcp" },
+    () => {
+      assert.throws(() => resolveWebSearchTool(), CodingPlanConfigError);
+    },
+  );
+  withEnv(
+    { ACP_GLM_REGION: "global", ACP_GLM_WEB_READER_MCP_ENDPOINT: "http://localhost:8080/mcp" },
+    () => {
+      assert.throws(() => resolveWebReaderTool(), CodingPlanConfigError);
+    },
+  );
+});
+
+test("region-bound web tools carry a refuse-redirects policy; legacy does not", () => {
+  withEnv({ ACP_GLM_REGION: "cn" }, () => {
+    assert.equal(resolveWebSearchTool().redirectPolicy, "error");
+    assert.equal(resolveWebReaderTool().redirectPolicy, "error");
+  });
+  withEnv({ ACP_GLM_REGION: undefined }, () => {
+    assert.equal(resolveWebSearchTool().redirectPolicy, undefined);
+    assert.equal(resolveWebReaderTool().redirectPolicy, undefined);
+  });
+});
+
+test("the region-bound redirect policy reaches the wire on every MCP request", async () => {
+  await withEnvAsync({ ACP_GLM_REGION: "cn" }, async () => {
+    const seen: Array<RequestInit | undefined> = [];
+    const client = new ZaiMcpClient((async (_input: unknown, init?: RequestInit) => {
+      seen.push(init);
+      throw new Error("stop-after-first-request");
+    }));
+    const webSearch = resolveWebSearchTool();
+    await assert.rejects(
+      client.callTool({
+        endpoint: webSearch.endpoint!,
+        toolName: "webSearchPrime",
+        arguments: { query: "q" },
+        apiKey: "test-key",
+        redirectPolicy: webSearch.redirectPolicy,
+      }),
+      /stop-after-first-request/,
+    );
+    assert.equal(seen[0]?.redirect, "error");
+  });
+});
+
+test("legacy web tools keep the pre-region redirect behavior on the wire", async () => {
+  await withEnvAsync({ ACP_GLM_REGION: undefined }, async () => {
+    const seen: Array<RequestInit | undefined> = [];
+    const client = new ZaiMcpClient((async (_input: unknown, init?: RequestInit) => {
+      seen.push(init);
+      throw new Error("stop-after-first-request");
+    }));
+    const webSearch = resolveWebSearchTool();
+    await assert.rejects(
+      client.callTool({
+        endpoint: webSearch.endpoint!,
+        toolName: "webSearchPrime",
+        arguments: { query: "q" },
+        apiKey: "test-key",
+        redirectPolicy: webSearch.redirectPolicy,
+      }),
+      /stop-after-first-request/,
+    );
+    assert.equal(seen[0]?.redirect, undefined);
+  });
+});
+
+test("the environment is restored after each helper scope", () => {
+  const probe = "ACP_GLM_REGION";
+  const before = process.env[probe];
+  withEnv({ [probe]: "cn" }, () => {
+    assert.equal(process.env[probe], "cn");
+  });
+  assert.equal(process.env[probe], before);
 });
