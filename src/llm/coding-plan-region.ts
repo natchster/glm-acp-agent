@@ -348,6 +348,17 @@ export function resolveWebReaderTool(env?: NodeJS.ProcessEnv): WebToolResolution
   return resolveWebTool("reader", CODING_PLAN_PROFILES.global.webReaderMcp, env);
 }
 
+/**
+ * Credentials resolved from sources the redactor cannot see (a saved
+ * credentials.json key, for example) are registered here so they are masked
+ * like the environment values. Nothing is copied into the environment.
+ */
+const registeredSecrets = new Set<string>();
+
+export function registerSecret(secret: string | undefined): void {
+  if (secret && secret.length > 0) registeredSecrets.add(secret);
+}
+
 /** Replace the live API key and bearer tokens before anything is written to stderr. */
 export function redactSecrets(text: string, env?: NodeJS.ProcessEnv): string {
   const source = envOf(env);
@@ -355,6 +366,9 @@ export function redactSecrets(text: string, env?: NodeJS.ProcessEnv): string {
   for (const name of ["Z_AI_API_KEY", "Z_AI_ORGANIZATION_ID", "Z_AI_PROJECT_ID"]) {
     const secret = source[name];
     if (secret && secret.length > 0) out = out.split(secret).join("****");
+  }
+  for (const secret of registeredSecrets) {
+    out = out.split(secret).join("****");
   }
   return out
     .replace(/Bearer\s+\S+/gi, "Bearer ****")

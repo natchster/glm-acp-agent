@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
-import { CodingPlanConfigError, codingPlanInstanceId } from "./coding-plan-region.js";
+import { CodingPlanConfigError, codingPlanInstanceId, registerSecret } from "./coding-plan-region.js";
 import { debug, maskSecret } from "./logger.js";
 
 /**
@@ -138,16 +138,21 @@ export function resolveApiKey(): string | undefined {
       );
     }
     debug("resolveApiKey: source=test");
+    registerSecret(testKey);
     return testKey;
   }
   const fromEnv = process.env["Z_AI_API_KEY"];
   if (typeof fromEnv === "string" && fromEnv.length > 0) {
     debug(`resolveApiKey: source=env key=${maskSecret(fromEnv)}`);
+    registerSecret(fromEnv);
     return fromEnv;
   }
   const fromFile = readCredentialsKey();
   if (fromFile) {
     debug(`resolveApiKey: source=file key=${maskSecret(fromFile)}`);
+    // A saved key is invisible to the env-based redactor; register it so a
+    // provider error body containing the key is still masked on stderr.
+    registerSecret(fromFile);
   } else {
     debug("resolveApiKey: no key found");
   }
