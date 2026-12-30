@@ -14,7 +14,9 @@ function withEnv(values: Record<string, string | undefined>, run: () => void): v
     }
     run();
   } finally {
-    for (const [key, value] of Object.entries(values)) {
+    // Restore what the caller had before this helper ran; restoring `values`
+    // would leak the test's settings into later tests.
+    for (const [key, value] of saved) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
@@ -48,6 +50,31 @@ test("client stdio MCP processes do not inherit Coding Plan credentials", () => 
         env: [{ name: "Z_AI_API_KEY", value: "server-declared" }],
       } as unknown as Parameters<typeof buildStdioEnv>[0]);
       assert.equal(explicit["Z_AI_API_KEY"], "server-declared");
+    },
+  );
+});
+
+test("the isolation strip matches inherited names without regard to case", () => {
+  withEnv(
+    {
+      // On Windows the environment itself is case-insensitive, so a parent
+      // that exports `z_ai_api_key` supplies the same variable as the
+      // canonical name; the strip must not miss it.
+      z_ai_api_key: SECRET,
+      Z_ai_Organization_Id: "org-lowercase",
+      PATH: process.env["PATH"] ?? "",
+    },
+    () => {
+      const env = buildStdioEnv({
+        name: "client",
+        command: "tool",
+        args: [],
+        env: [],
+      } as unknown as Parameters<typeof buildStdioEnv>[0]);
+      assert.equal(env["z_ai_api_key"], undefined);
+      assert.equal(env["Z_AI_API_KEY"], undefined);
+      assert.equal(env["Z_ai_Organization_Id"], undefined);
+      assert.equal(env["Z_AI_ORGANIZATION_ID"], undefined);
     },
   );
 });

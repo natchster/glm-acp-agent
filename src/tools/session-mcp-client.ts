@@ -972,7 +972,13 @@ const ISOLATED_FROM_CLIENT_MCP = ["Z_AI_API_KEY", "Z_AI_ORGANIZATION_ID", "Z_AI_
 
 export function buildStdioEnv(server: McpServerStdio): NodeJS.ProcessEnv {
   const env = { ...process.env };
-  for (const name of ISOLATED_FROM_CLIENT_MCP) delete env[name];
+  // Match isolated names without regard to case: on Windows the environment is
+  // case-insensitive, so an inherited `z_ai_api_key` supplies the same
+  // variable as `Z_AI_API_KEY` and an exact-key delete would miss it.
+  const isolated = new Set(ISOLATED_FROM_CLIENT_MCP.map((name) => name.toUpperCase()));
+  for (const name of Object.keys(env)) {
+    if (isolated.has(name.toUpperCase())) delete env[name];
+  }
   for (const entry of server.env) {
     env[entry.name] = entry.value;
   }
