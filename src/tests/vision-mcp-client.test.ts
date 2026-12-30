@@ -599,3 +599,36 @@ test("StdioVisionMcpClient rejects a rediscovered catalog with duplicate tool na
   await assert.rejects(callPromise, /duplicate tool name/i);
   await client.dispose();
 });
+
+test("the vision mode option reaches the child environment (ZHIPU vs default ZAI)", async () => {
+  for (const [mode, expected] of [["ZHIPU", "ZHIPU"], [undefined, "ZAI"]] as const) {
+    const { child, pushStdout, pushStderr } = makeFakeChild();
+    let seenEnv: NodeJS.ProcessEnv | undefined;
+    const client = new StdioVisionMcpClient({
+      apiKey: "k",
+      ...(mode ? { mode } : {}),
+      spawn: (_command, _args, options) => {
+        seenEnv = options.env;
+        return child as never;
+      },
+    });
+    const call = client
+      .callTool("image_analysis", { image_source: "/tmp/x.png", prompt: "describe" })
+      .catch(() => "failed");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(seenEnv?.Z_AI_MODE, expected);
+    assert.equal(seenEnv?.Z_AI_API_KEY, "k");
+    pushStdout(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } }) + "\n");
+    pushStderr("");
+    await client.dispose();
+    await call;
+  }
+});
+
+test("StdioVisionMcpClient does not start an unpinned package", async () => {
+  const client = new StdioVisionMcpClient({ apiKey: "synthetic-test-key" });
+  await assert.rejects(
+    () => client.callTool("image_analysis", { image_source: "x" }),
+    /not pinned to a verified release/,
+  );
+});

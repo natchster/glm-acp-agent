@@ -38,6 +38,13 @@ export interface ZaiMcpToolCall {
   arguments: Record<string, unknown>;
   apiKey: string;
   signal?: AbortSignal;
+  /**
+   * When set to "error" (region-bound web tools), every request of this call
+   * refuses redirects instead of following them: a 3xx to another host must
+   * not carry the Authorization header out of the selected region. Undefined
+   * keeps the pre-region behavior of following redirects.
+   */
+  redirectPolicy?: "error";
 }
 
 export interface ZaiMcpClientOptions extends McpHttpTimingOptions {
@@ -89,7 +96,8 @@ export class ZaiMcpClient {
       "tools/call",
       call.signal,
       session.sessionId,
-      resolvedName
+      resolvedName,
+      call.redirectPolicy
     );
     return result;
   }
@@ -108,6 +116,7 @@ export class ZaiMcpClient {
   }
 
   private async initialize(call: ZaiMcpToolCall, cacheKey: string, signal: AbortSignal) {
+    const redirect = call.redirectPolicy;
     const initializeResponse = await this.fetchJsonRpc(
       call.endpoint,
       call.apiKey,
@@ -126,7 +135,10 @@ export class ZaiMcpClient {
         },
       },
       "initialize",
-      signal
+      signal,
+      undefined,
+      undefined,
+      redirect
     );
 
     const sessionId = initializeResponse.sessionId;
@@ -139,14 +151,16 @@ export class ZaiMcpClient {
       },
       "notifications/initialized",
       signal,
-      sessionId
+      sessionId,
+      redirect
     );
 
     const tools = await this.discoverTools(
       call.endpoint,
       call.apiKey,
       sessionId,
-      signal
+      signal,
+      redirect
     );
     const session = { sessionId, initialized: true, tools };
     this.sessions.set(cacheKey, session);
@@ -157,7 +171,8 @@ export class ZaiMcpClient {
     endpoint: string,
     apiKey: string,
     sessionId: string | undefined,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    redirect?: RequestRedirect
   ): Promise<DiscoveredTool[]> {
     const rawTools = await collectToolPages({
       signal: signal ?? new AbortController().signal,
@@ -177,7 +192,9 @@ export class ZaiMcpClient {
           },
           "tools/list",
           pageSignal,
-          sessionId
+          sessionId,
+          undefined,
+          redirect
         );
         return parseToolPage(response.body.result);
       },
@@ -198,7 +215,8 @@ export class ZaiMcpClient {
     stage: string,
     signal?: AbortSignal,
     sessionId?: string,
-    mcpName?: string
+    mcpName?: string,
+    redirect?: RequestRedirect
   ): Promise<unknown> {
     const response = await this.fetchJsonRpc(
       endpoint,
@@ -208,7 +226,8 @@ export class ZaiMcpClient {
       stage,
       signal,
       sessionId,
-      mcpName
+      mcpName,
+      redirect
     );
     return response.body.result;
   }
@@ -219,19 +238,23 @@ export class ZaiMcpClient {
     body: JsonRpcRequest,
     mcpMethod: string,
     signal?: AbortSignal,
-    sessionId?: string
+    sessionId?: string,
+    redirect?: RequestRedirect
   ): Promise<void> {
     await fetchMcpHttp(endpoint, {
       method: "POST",
       headers: buildHeaders(apiKey, mcpMethod, sessionId),
       body: JSON.stringify(body),
+      ...(redirect ? { redirect } : {}),
     }, async (response, requestSignal) => {
       if (!response.ok) {
         const text = await readMcpHttpResponseText(response, requestSignal, this.limits.bodyIdleTimeoutMs);
         throw new Error(formatMcpError(mcpMethod, response.status, text));
       }
       cancelMcpHttpBody(response);
-    }, signal, this.limits, this.fetchImpl);
+    }, signal, this.limits, this.fetchImpl).catch((err: unknown) => {
+      throw remapRedirectRefusal(err, mcpMethod, redirect);
+    });
   }
 
   private async fetchJsonRpc(
@@ -242,12 +265,14 @@ export class ZaiMcpClient {
     stage: string,
     signal?: AbortSignal,
     sessionId?: string,
-    mcpName?: string
+    mcpName?: string,
+    redirect?: RequestRedirect
   ): Promise<{ body: McpHttpJsonRpcResponse; sessionId?: string }> {
     return fetchMcpHttp(endpoint, {
       method: "POST",
       headers: buildHeaders(apiKey, mcpMethod, sessionId, mcpName),
       body: JSON.stringify(body),
+      ...(redirect ? { redirect } : {}),
     }, async (response, requestSignal) => {
       if (!response.ok) {
         const text = await readMcpHttpResponseText(response, requestSignal, this.limits.bodyIdleTimeoutMs);
@@ -263,7 +288,9 @@ export class ZaiMcpClient {
         body: parsed,
         sessionId: response.headers.get("MCP-Session-Id") ?? undefined,
       };
-    }, signal, this.limits, this.fetchImpl);
+    }, signal, this.limits, this.fetchImpl).catch((err: unknown) => {
+      throw remapRedirectRefusal(err, stage, redirect);
+    });
   }
 }
 
@@ -330,6 +357,15 @@ function formatMcpError(stage: string, status: number, body: string): string {
     return `MCP ${stage} failed: HTTP ${status}. Coding Plan quota/base URL/tool eligibility likely is not being met (business code 1113). ${shown}`;
   }
   return `MCP ${stage} failed: HTTP ${status}: ${shown}`;
+}
+
+/** Turn undici's bare redirect refusal into an actionable Coding Plan message. */
+function remapRedirectRefusal(err: unknown, stage: string, redirect?: RequestRedirect): unknown {
+  if (redirect !== "error" || !(err instanceof TypeError)) return err;
+  if (!/redirect/i.test(err.message)) return err;
+  return new Error(
+    `MCP ${stage} refused a redirect. Coding Plan web requests stay on the selected region host; the Authorization header is not forwarded to another host.`
+  );
 }
 
 function formatJsonRpcError(stage: string, error: NonNullable<McpHttpJsonRpcResponse["error"]>): string {

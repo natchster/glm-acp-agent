@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
+import { CodingPlanConfigError, codingPlanInstanceId, registerSecret } from "./coding-plan-region.js";
 import { debug, maskSecret } from "./logger.js";
 
 /**
@@ -44,11 +45,14 @@ export interface TeamSeat {
   projectId?: string;
 }
 
-/** Path to the credentials JSON file. Honours `$XDG_CONFIG_HOME`. */
+/** Path to the credentials JSON file. Honours `$XDG_CONFIG_HOME` and `ACP_GLM_INSTANCE_ID`. */
 export function credentialsPath(): string {
   const xdg = process.env["XDG_CONFIG_HOME"];
   const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".config");
-  return join(base, "glm-acp-agent", "credentials.json");
+  const instance = codingPlanInstanceId();
+  return instance
+    ? join(base, "glm-acp-agent", "instances", instance, "credentials.json")
+    : join(base, "glm-acp-agent", "credentials.json");
 }
 
 /** Read the API key from the credentials file, returning undefined if absent. */
@@ -103,6 +107,13 @@ export function resolveTeamSeat(): TeamSeat {
       ...(projectId ? { projectId } : {}),
     };
   }
+  // Test mode skips the credentials file for the API key; it must skip the
+  // stored team seat too, so the developer's real organization/project ids
+  // are never sent to a local mock.
+  if (process.env["ACP_GLM_TEST_MODE"]?.trim() === "1") {
+    debug("resolveTeamSeat: source=test (file skipped)");
+    return {};
+  }
   const fromFile = readCredentialsTeamSeat();
   debug(`resolveTeamSeat: source=${fromFile.organizationId || fromFile.projectId ? "file" : "none"}`);
   return fromFile;
@@ -113,14 +124,35 @@ export function resolveTeamSeat(): TeamSeat {
  * neither source has one set.
  */
 export function resolveApiKey(): string | undefined {
+  if (process.env["ACP_GLM_TEST_MODE"]?.trim() === "1") {
+    const testKey = process.env["ACP_GLM_TEST_API_KEY"]?.trim();
+    const productionKey = process.env["Z_AI_API_KEY"]?.trim();
+    if (!testKey) {
+      throw new CodingPlanConfigError(
+        "ACP_GLM_TEST_MODE requires ACP_GLM_TEST_API_KEY. The production key and credentials file are not read.",
+      );
+    }
+    if (productionKey && productionKey === testKey) {
+      throw new CodingPlanConfigError(
+        "ACP_GLM_TEST_MODE refused a test key that matches Z_AI_API_KEY.",
+      );
+    }
+    debug("resolveApiKey: source=test");
+    registerSecret(testKey);
+    return testKey;
+  }
   const fromEnv = process.env["Z_AI_API_KEY"];
   if (typeof fromEnv === "string" && fromEnv.length > 0) {
     debug(`resolveApiKey: source=env key=${maskSecret(fromEnv)}`);
+    registerSecret(fromEnv);
     return fromEnv;
   }
   const fromFile = readCredentialsKey();
   if (fromFile) {
     debug(`resolveApiKey: source=file key=${maskSecret(fromFile)}`);
+    // A saved key is invisible to the env-based redactor; register it so a
+    // provider error body containing the key is still masked on stderr.
+    registerSecret(fromFile);
   } else {
     debug("resolveApiKey: no key found");
   }
