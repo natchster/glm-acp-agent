@@ -22,9 +22,15 @@
  */
 import { startAgentRuntime } from "./protocol/connection.js";
 import { parseMaxTurnsFlag } from "./cli-args.js";
+import { codingPlanRegionCapability } from "./llm/coding-plan-region.js";
 import { runSetup } from "./setup.js";
 
 const args = process.argv.slice(2);
+
+if (args.includes("--print-coding-plan-capability")) {
+  process.stdout.write(`${JSON.stringify(codingPlanRegionCapability())}\n`);
+  process.exit(0);
+}
 
 if (args.includes("--setup")) {
   runSetup()
@@ -43,6 +49,7 @@ if (args.includes("--setup")) {
       "  glm-acp-agent           Start the ACP stdio loop (run by an ACP client)",
       "  glm-acp-agent --setup   Interactively store your Z.AI API key on disk",
       "  glm-acp-agent --max-turns <n>  Max model/tool turns per prompt",
+      "  glm-acp-agent --print-coding-plan-capability  Print the Coding Plan region capability and exit",
       "  glm-acp-agent --help    Show this message",
       "",
       "Environment variables:",
@@ -54,7 +61,8 @@ if (args.includes("--setup")) {
       "  ACP_GLM_COMMAND_TIMEOUT_MS     run_command deadline in milliseconds (default 120000)",
       "  ACP_GLM_COMMAND_OUTPUT_LIMIT_BYTES  Combined run_command stdout/stderr limit in bytes (default 65536)",
       "  ACP_GLM_AVAILABLE_MODELS       Comma-separated list of advertised models",
-      "  ACP_GLM_BASE_URL               Override the Z.AI API base URL",
+      "  ACP_GLM_REGION                 cn or global; binds every Coding Plan surface to that region's documented endpoints (unset keeps default behavior)",
+      "  ACP_GLM_BASE_URL               Override the Z.AI API base URL (with ACP_GLM_REGION set: must be that region's Coding Plan URL or a loopback mock)",
       "  ACP_GLM_MAX_TOKENS             Per-call max output tokens (default 32768)",
       "  ACP_GLM_THINKING               Force thinking mode (true / false)",
       "  ACP_GLM_STREAM_THINKING        Forward reasoning to the client as thought chunks (default true)",
