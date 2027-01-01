@@ -88,6 +88,8 @@ All MCP transports share an 8 MiB response cap (`MCP_RESPONSE_LIMIT_BYTES`): HTT
 
 ACP clients may attach MCP server definitions when creating or loading a session. The agent supports client-configured **stdio** and **HTTP** MCP servers. **SSE is unsupported and rejected** when the agent tries to connect. In the ACP SDK capability schema, `mcpCapabilities.http` advertises HTTP support and `mcpCapabilities.sse` advertises SSE support. This agent advertises only `http: true` and does not advertise SSE; the capability object has no stdio flag.
 
+A client-supplied server that fails to start or to list its tools is skipped: the session opens with the remaining servers, and the agent writes `Skipping MCP server "<name>": <reason>` to stderr. Only a cancelled setup still fails the session.
+
 A stdio MCP child starts with a copy of the agent process environment, then the server's configured environment entries override matching inherited values. This can pass credentials such as `Z_AI_API_KEY` to that child. Review client-supplied MCP commands and environment values as trusted code/configuration.
 
 ### Context compaction

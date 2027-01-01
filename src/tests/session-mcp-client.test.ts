@@ -114,11 +114,14 @@ async function createDelayedMcpFixtures(configs: DelayedMcpFixtureConfig[]) {
   let activeRequests = 0;
   let peakActiveRequests = 0;
   const deleteCounts = new Map<string, number>();
+  const toolsListStarted = new Map<string, Promise<void>>();
   const fixtures: Server[] = [];
   const servers: McpServer[] = [];
 
   for (const config of configs) {
     deleteCounts.set(config.name, 0);
+    let markToolsListStarted!: () => void;
+    toolsListStarted.set(config.name, new Promise<void>((resolve) => { markToolsListStarted = resolve; }));
     const fixture = createServer((request, response) => {
       void (async () => {
         if (request.method === "DELETE") {
@@ -129,6 +132,7 @@ async function createDelayedMcpFixtures(configs: DelayedMcpFixtureConfig[]) {
         let text = "";
         for await (const chunk of request) text += chunk;
         const message = JSON.parse(text) as { id?: number; method?: string };
+        if (message.method === "tools/list") markToolsListStarted();
         activeRequests += 1;
         peakActiveRequests = Math.max(peakActiveRequests, activeRequests);
         try {
@@ -166,9 +170,13 @@ async function createDelayedMcpFixtures(configs: DelayedMcpFixtureConfig[]) {
     servers,
     get peakActiveRequests() { return peakActiveRequests; },
     deleteCount: (name: string) => deleteCounts.get(name) ?? 0,
+    toolsListStarted: (name: string) => toolsListStarted.get(name)!,
     close: async () => {
       await Promise.all(fixtures.map((fixture) => new Promise<void>((resolve, reject) => {
         fixture.close((error) => error ? reject(error) : resolve());
+        // A DELETE sent after a cancelled request opens a fresh keep-alive socket that close()
+        // alone waits on for the client's ~3 s pool expiry.
+        fixture.closeAllConnections();
       })));
     },
   };
@@ -199,20 +207,99 @@ test("connectSessionMcpServers bounds parallel discovery and preserves configure
   }
 });
 
-test("connectSessionMcpServers disposes every started client after parallel discovery failure", async () => {
+test("connectSessionMcpServers skips a server that fails discovery and keeps the others", async () => {
   const fixtures = await createDelayedMcpFixtures([
     { name: "broken", delayMs: 5, toolsListDelayMs: 5, failToolsList: true },
     { name: "slow-one", delayMs: 5, toolsListDelayMs: 100 },
     { name: "slow-two", delayMs: 5, toolsListDelayMs: 100 },
   ]);
+  let tools: SessionMcpTools | undefined;
   try {
-    await assert.rejects(connectSessionMcpServers(fixtures.servers), /broken tools\/list failed/);
+    tools = await connectSessionMcpServers(fixtures.servers);
     assert.equal(fixtures.peakActiveRequests, 3);
-    assert.equal(fixtures.deleteCount("broken"), 1);
+    assert.deepEqual(tools.toolNames, ["phase5_fixture_tool", "slow-two_phase5_fixture_tool"]);
+    assert.equal(fixtures.deleteCount("broken"), 1, "the failed server's client is disposed right away");
+    assert.equal(fixtures.deleteCount("slow-one"), 0);
+    assert.equal(fixtures.deleteCount("slow-two"), 0);
+    await tools.dispose();
+    assert.equal(fixtures.deleteCount("slow-one"), 1);
+    assert.equal(fixtures.deleteCount("slow-two"), 1);
+  } finally {
+    await tools?.dispose();
+    await fixtures.close();
+  }
+});
+
+test("connectSessionMcpServers still rejects when setup is cancelled", async () => {
+  const fixtures = await createDelayedMcpFixtures([
+    { name: "slow-one", delayMs: 5, toolsListDelayMs: 100 },
+    { name: "slow-two", delayMs: 5, toolsListDelayMs: 100 },
+  ]);
+  try {
+    const controller = new AbortController();
+    const setup = connectSessionMcpServers(fixtures.servers, controller.signal);
+    // Only a server past its handshake holds a session ID, and dispose sends no DELETE
+    // without one: abort once both are waiting on tools/list, not after a fixed delay.
+    await Promise.all([fixtures.toolsListStarted("slow-one"), fixtures.toolsListStarted("slow-two")]);
+    controller.abort();
+    await assert.rejects(setup, /cancelled/i);
     assert.equal(fixtures.deleteCount("slow-one"), 1);
     assert.equal(fixtures.deleteCount("slow-two"), 1);
   } finally {
     await fixtures.close();
+  }
+});
+
+test("connectSessionMcpServers rejects when cancelled while disposing a skipped server", { timeout: 5_000 }, async () => {
+  const savedFetch = globalThis.fetch;
+  const deletes: Record<string, number> = { broken: 0, healthy: 0 };
+  let healthyListed!: () => void;
+  const healthyToolsListServed = new Promise<void>((resolve) => { healthyListed = resolve; });
+  let brokenDeleteStarted!: () => void;
+  const brokenDeleteInFlight = new Promise<void>((resolve) => { brokenDeleteStarted = resolve; });
+  let releaseBrokenDelete!: () => void;
+  const released = new Promise<void>((resolve) => { releaseBrokenDelete = resolve; });
+  globalThis.fetch = (async (url, init) => {
+    const name = String(url).endsWith("/broken") ? "broken" : "healthy";
+    if (init?.method === "DELETE") {
+      deletes[name] = (deletes[name] ?? 0) + 1;
+      if (name === "broken") {
+        brokenDeleteStarted();
+        await released;
+      }
+      return new Response(null, { status: 202 });
+    }
+    const body = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string };
+    if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (name === "healthy" && body.method === "tools/list") healthyListed();
+    // The broken server only starts once the healthy one has listed its tools, so the healthy
+    // discovery is long finished by the abort below and only the cleanup path is exercised.
+    if (name === "broken" && body.method === "initialize") await healthyToolsListServed;
+    if (name === "broken" && body.method === "tools/list") {
+      return new Response("fixture discovery failure", { status: 500 });
+    }
+    const result = body.method === "initialize"
+      ? { protocolVersion: "2025-06-18", capabilities: {} }
+      : { tools: [{ name: "tool" }] };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
+      headers: { "Content-Type": "application/json", "MCP-Session-Id": name },
+    });
+  }) as typeof fetch;
+  try {
+    const controller = new AbortController();
+    const setup = connectSessionMcpServers([
+      { type: "http", name: "broken", url: "https://mcp.example.test/broken", headers: [] },
+      { type: "http", name: "healthy", url: "https://mcp.example.test/healthy", headers: [] },
+    ], controller.signal);
+    // The broken worker is inside dispose() of the server it just skipped.
+    await brokenDeleteInFlight;
+    controller.abort();
+    releaseBrokenDelete();
+    await assert.rejects(setup, /cancelled/i);
+    assert.equal(deletes["broken"], 1);
+    assert.equal(deletes["healthy"], 1, "a cancelled setup must dispose the healthy client instead of returning it");
+  } finally {
+    globalThis.fetch = savedFetch;
   }
 });
 
@@ -441,7 +528,7 @@ test("HTTP MCP forwards cancellation to a stalled initialized notification", asy
   }
 });
 
-test("HTTP discovery rejects malformed later pages rather than exposing a partial catalog", async () => {
+test("HTTP discovery drops a server with malformed later pages rather than exposing a partial catalog", async () => {
   const savedFetch = globalThis.fetch;
   try {
     for (const invalid of [null, { tools: {} }, { tools: [null] }, { tools: [{ name: 42 }] }]) {
@@ -454,7 +541,9 @@ test("HTTP discovery rejects malformed later pages rather than exposing a partia
           : {};
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), { headers: { "Content-Type": "application/json" } });
       }) as typeof fetch;
-      await assert.rejects(connectSessionMcpServers([{ type: "http", name: "fixture", url: "https://fixture.invalid", headers: [] }]), /malformed.*tools\/list/i);
+      const tools = await connectSessionMcpServers([{ type: "http", name: "fixture", url: "https://fixture.invalid", headers: [] }]);
+      assert.deepEqual(tools.toolNames, [], "a malformed catalog drops the server, never a partial catalog");
+      await tools.dispose();
     }
   } finally { globalThis.fetch = savedFetch; }
 });
@@ -872,6 +961,22 @@ test("StdioMcpClient rejects cmd.exe metacharacters in client-supplied args befo
   assert.equal(spawned, false);
 });
 
+test("StdioMcpClient never echoes a rejected argument, which may carry a password", async () => {
+  const client = new StdioMcpClient(
+    stdioServer({ args: ["-y", "@example/mcp-docs", "--password", "p@ss!word%"] }),
+    { platform: "win32", comSpec: "cmd.exe", spawn: () => makeFakeChild().child as never },
+  );
+
+  // The startup error is written to stderr whenever the server is skipped.
+  let message = "";
+  await assert.rejects(() => client.listTools(), (err: Error) => {
+    message = err.message;
+    return true;
+  });
+  assert.doesNotMatch(message, /p@ss|word%/);
+  assert.match(message, /argument 4 contains the shell metacharacter "!"/);
+});
+
 test("StdioMcpClient rejects cmd.exe metacharacters in the command before spawning", async () => {
   let spawned = false;
   const client = new StdioMcpClient(stdioServer({ command: "C:\\tools & calc.exe\\mcp-docs.cmd", args: [] }), {
@@ -1228,7 +1333,7 @@ test("HTTP dispose aborts its DELETE request once disposal returns", async () =>
 });
 
 for (const scenario of ["within a page", "across pages"] as const) {
-  test(`HTTP discovery rejects duplicate tool names ${scenario}`, async () => {
+  test(`HTTP discovery drops a server with duplicate tool names ${scenario}`, async () => {
     const savedFetch = globalThis.fetch;
     try {
       globalThis.fetch = (async (_url, init) => {
@@ -1244,10 +1349,9 @@ for (const scenario of ["within a page", "across pages"] as const) {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: page }),
           { headers: { "Content-Type": "application/json" } });
       }) as typeof fetch;
-      await assert.rejects(
-        connectSessionMcpServers([{ type: "http", name: "fixture", url: "https://fixture.invalid", headers: [] }]),
-        /duplicate tool name/i,
-      );
+      const tools = await connectSessionMcpServers([{ type: "http", name: "fixture", url: "https://fixture.invalid", headers: [] }]);
+      assert.deepEqual(tools.toolNames, [], "a server with duplicate tool names is dropped");
+      await tools.dispose();
     } finally { globalThis.fetch = savedFetch; }
   });
 }

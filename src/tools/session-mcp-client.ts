@@ -1,6 +1,7 @@
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServer, McpServerHttp, McpServerStdio } from "@agentclientprotocol/sdk";
 import { TOOL_DEFINITIONS, type ToolDefinition } from "./definitions.js";
+import { warn } from "../llm/logger.js";
 import {
   collectToolPages,
   assertValidToolPage,
@@ -147,24 +148,38 @@ export async function connectSessionMcpServers(
   const clientsByServer: Array<ConnectedMcpClient | undefined> = new Array(servers.length);
   const discoveredTools: Array<McpTool[] | undefined> = new Array(servers.length);
   let nextServerIndex = 0;
-  let setupFailed = false;
+  let setupCancelled = false;
 
   const connectNextServer = async (): Promise<void> => {
-    while (!setupFailed) {
+    while (!setupCancelled) {
       const index = nextServerIndex++;
       if (index >= servers.length) return;
       const server = servers[index];
+      if (signal?.aborted) {
+        setupCancelled = true;
+        throw new Error("MCP session setup cancelled");
+      }
+      let client: ConnectedMcpClient | undefined;
       try {
-        if (signal?.aborted) throw new Error("MCP session setup cancelled");
-        const client = createClient(server);
+        client = createClient(server);
         clients.push(client);
         clientsByServer[index] = client;
         const tools = await client.listTools(signal);
         assertUniqueSourceNames(tools, server.name);
         discoveredTools[index] = tools;
       } catch (err) {
-        setupFailed = true;
-        throw err;
+        if (signal?.aborted) {
+          setupCancelled = true;
+          throw err;
+        }
+        // One client-supplied server that cannot start must not take the whole session down:
+        // drop it, keep the others, and say why on stderr.
+        clientsByServer[index] = undefined;
+        if (client) {
+          clients.splice(clients.indexOf(client), 1);
+          await client.dispose().catch(() => undefined);
+        }
+        warn(`Skipping MCP server "${server.name}": ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   };
@@ -172,11 +187,15 @@ export async function connectSessionMcpServers(
   try {
     const workerCount = Math.min(MAX_CONCURRENT_MCP_SERVER_STARTUPS, servers.length);
     await Promise.all(Array.from({ length: workerCount }, () => connectNextServer()));
+    // A worker disposing a skipped server while the caller aborted leaves the loop through
+    // the end-of-list exit, which never observes the abort. Check again before handing out
+    // the healthy clients, so they are disposed instead of surviving a cancelled setup.
+    if (signal?.aborted) throw new Error("MCP session setup cancelled");
     for (let index = 0; index < servers.length; index += 1) {
       const server = servers[index];
       const serverClient = clientsByServer[index];
       const tools = discoveredTools[index];
-      if (!serverClient || !tools) throw new Error(`MCP server "${server.name}" did not return a tool catalog`);
+      if (!serverClient || !tools) continue;
       for (const tool of tools) {
         const exposedName = chooseToolName(tool.name, server.name, usedNames);
         usedNames.add(exposedName);
@@ -674,13 +693,16 @@ export class StdioMcpClient implements ConnectedMcpClient {
     if (platform !== "win32" || !needsWindowsShim(command)) {
       return { command, args };
     }
-    for (const token of [command, ...args]) {
-      if (CMD_METACHARACTERS.test(token)) {
-        throw new Error(
-          `MCP ${this.server.name} startup failed: unsafe token for the cmd.exe launch of \`${command}\` ` +
-            `(contains a shell metacharacter): ${token}`
-        );
-      }
+    // A rejected argument is never echoed: client-supplied args can carry a password, and
+    // this error reaches stderr whenever the server is skipped.
+    for (const [index, token] of [command, ...args].entries()) {
+      const metacharacter = token.match(CMD_METACHARACTERS)?.[0];
+      if (!metacharacter) continue;
+      const which = index === 0 ? "the command" : `argument ${index}`;
+      throw new Error(
+        `MCP ${this.server.name} startup failed: unsafe token for the cmd.exe launch of \`${command}\` ` +
+          `(${which} contains the shell metacharacter ${JSON.stringify(metacharacter)})`
+      );
     }
     const comSpec = this.opts.comSpec ?? process.env["ComSpec"] ?? "cmd.exe";
     // Quote whitespace tokens (cmd.exe must keep them as one argv entry) and empty
